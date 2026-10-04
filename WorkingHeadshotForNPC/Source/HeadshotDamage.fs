@@ -5,12 +5,15 @@ open System
 [<RequireQualifiedAccess>]
 module internal HeadshotDamage =
     [<Literal>]
-    let TotalMultiplier = 1000.0f
-    let tryCalculateAdditionalDamage (baseDamage: single) =
-        if not (Single.IsFinite(baseDamage)) || baseDamage <= 0.0f then
+    let BulletDamageType = 3
+
+    let tryCalculateAdditionalDamage multiplier (baseDamage: single) =
+        if multiplier <= 1 ||
+           not (Single.IsFinite(baseDamage)) ||
+           baseDamage <= 0.0f then
             None
         else
-            let additional = double baseDamage * double (TotalMultiplier - 1.0f)
+            let additional = double baseDamage * double (multiplier - 1)
             let rounded = Math.Round(additional, MidpointRounding.AwayFromZero)
 
             if rounded <= 0.0 then

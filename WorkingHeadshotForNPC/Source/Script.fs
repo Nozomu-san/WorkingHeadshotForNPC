@@ -1,6 +1,7 @@
 namespace PedHeadAim.Source
 
 open System
+open System.IO
 open System.Threading.Tasks
 open CommunityScriptHookVDotNetCore.Source
 open LowLevelEvents.Source
@@ -11,86 +12,178 @@ type PedHeadAimScript() =
     inherit Script4()
 
     let mutable runtime: PedHeadAimRuntime option = None
-    let mutable aimListener: ILowLevelListenerSubscription option = None
+    let mutable diagnostics: LongRangeDiagnostics option = None
+    let mutable aimedAt: ILowLevelSubscription<GunAimedAtEvent> option = None
     let mutable gunShots: ILowLevelSubscription<GunShotEvent> option = None
+    let mutable bulletImpacts: ILowLevelSubscription<BulletImpactEvent> option = None
     let mutable nearMisses: ILowLevelSubscription<GunShotWhizzedByEvent> option = None
+    let mutable meleeActions: ILowLevelSubscription<MeleeActionEvent> option = None
     let mutable damages: ILowLevelSubscription<EntityDamageEvent> option = None
+
+    let maximumEventsPerTick = 256
+    let eventStreamCount = 6
+    let mutable nextEventStream = 0
+
+    let tryProcessOne (value: PedHeadAimRuntime) =
+        let mutable attempts = 0
+        let mutable processed = false
+
+        while attempts < eventStreamCount && not processed do
+            let stream = nextEventStream
+            nextEventStream <- (nextEventStream + 1) % eventStreamCount
+
+            processed <-
+                match stream with
+                | 0 ->
+                    match aimedAt with
+                    | Some subscription ->
+                        let mutable event = Unchecked.defaultof<GunAimedAtEvent>
+                        if subscription.TryRead(&event) then
+                            value.ObserveAim(event) |> ignore
+                            true
+                        else
+                            false
+                    | None -> false
+                | 1 ->
+                    match damages with
+                    | Some subscription ->
+                        let mutable event = Unchecked.defaultof<EntityDamageEvent>
+                        if subscription.TryRead(&event) then
+                            value.ObserveDamage(event)
+                            true
+                        else
+                            false
+                    | None -> false
+                | 2 ->
+                    match gunShots with
+                    | Some subscription ->
+                        let mutable event = Unchecked.defaultof<GunShotEvent>
+                        if subscription.TryRead(&event) then
+                            value.ObserveShot(event)
+                            true
+                        else
+                            false
+                    | None -> false
+                | 3 ->
+                    match bulletImpacts with
+                    | Some subscription ->
+                        let mutable event = Unchecked.defaultof<BulletImpactEvent>
+                        if subscription.TryRead(&event) then
+                            value.ObserveImpact(event)
+                            true
+                        else
+                            false
+                    | None -> false
+                | 4 ->
+                    match nearMisses with
+                    | Some subscription ->
+                        let mutable event = Unchecked.defaultof<GunShotWhizzedByEvent>
+                        if subscription.TryRead(&event) then
+                            value.ObserveNearMiss(event)
+                            true
+                        else
+                            false
+                    | None -> false
+                | _ ->
+                    match meleeActions with
+                    | Some subscription ->
+                        let mutable event = Unchecked.defaultof<MeleeActionEvent>
+                        if subscription.TryRead(&event) then
+                            value.ObserveMelee(event)
+                            true
+                        else
+                            false
+                    | None -> false
+
+            attempts <- attempts + 1
+
+        processed
+
     override _.OnStartAsync(context: ScriptStartContext) : Task =
-        context.CancellationToken.ThrowIfCancellationRequested()
+        task {
+            context.CancellationToken.ThrowIfCancellationRequested()
 
-        let game =
-            context.Services.GetRequired<IStandardGameOperations>()
-        let weaponEvents =
-            context.Services.GetRequired<ILowLevelWeaponEventStream>()
-        let damageEvents =
-            context.Services.GetRequired<ILowLevelDamageStream>()
+            let game =
+                context.Services.GetRequired<IStandardGameOperations>()
+            let weaponEvents =
+                context.Services.GetRequired<ILowLevelWeaponEventStream>()
+            let combatEvents =
+                context.Services.GetRequired<ILowLevelCombatEventStream>()
+            let damageEvents =
+                context.Services.GetRequired<ILowLevelDamageStream>()
+            let environment =
+                context.Services.GetRequired<IScriptEnvironment>()
+            let diagnosticPath =
+                Path.Combine(
+                    Path.GetFullPath(environment.ScriptsDirectory),
+                    "WorkingHeadshotForNPC.log")
+            let diagnostic =
+                new LongRangeDiagnostics(diagnosticPath)
 
-        let value =
-            PedHeadAimRuntime(
-                game.Entities,
-                game.Peds,
-                game.Combat,
-                game.Ballistics,
-                game.Weapons,
-                game.Damage)
+            let! loaded =
+                Configuration.loadAsync
+                    environment.ScriptsDirectory
+                    context.CancellationToken
 
-        let listener =
-            weaponEvents.ListenGunAimedAt(
-                Action<GunAimedAtEvent>(fun event ->
-                    value.ObserveAim(event) |> ignore))
-        let shotSubscription =
-            weaponEvents.SubscribeGunShots(2048)
-        let nearMissSubscription =
-            weaponEvents.SubscribeGunShotWhizzedBy(2048)
-        let damageSubscription =
-            damageEvents.SubscribeDamage(2048)
+            for issue in loaded.Issues do
+                diagnostic.RecordConfigurationIssue(
+                    string issue.Severity,
+                    issue.Message)
 
-        runtime <- Some value
-        aimListener <- Some listener
-        gunShots <- Some shotSubscription
-        nearMisses <- Some nearMissSubscription
-        damages <- Some damageSubscription
+            let value =
+                PedHeadAimRuntime(
+                    game.Peds,
+                    game.Combat,
+                    game.Ballistics,
+                    game.Weapons,
+                    game.Damage,
+                    loaded.Configuration,
+                    diagnostic)
 
-        Task.CompletedTask
+            let aimSubscription =
+                weaponEvents.SubscribeGunAimedAt(2048)
+            let shotSubscription =
+                weaponEvents.SubscribeGunShots(2048)
+            let impactSubscription =
+                weaponEvents.SubscribeBulletImpacts(2048)
+            let nearMissSubscription =
+                weaponEvents.SubscribeGunShotWhizzedBy(2048)
+            let meleeSubscription =
+                combatEvents.SubscribeMeleeActions(2048)
+            let damageSubscription =
+                damageEvents.SubscribeDamage(2048)
+            runtime <- Some value
+            diagnostics <- Some diagnostic
+            aimedAt <- Some aimSubscription
+            gunShots <- Some shotSubscription
+            bulletImpacts <- Some impactSubscription
+            nearMisses <- Some nearMissSubscription
+            meleeActions <- Some meleeSubscription
+            damages <- Some damageSubscription
+        } :> Task
 
     override _.OnTick(_context: ScriptTickContext) =
         match runtime with
         | Some value ->
-            match gunShots with
-            | Some subscription ->
-                let mutable shot = Unchecked.defaultof<GunShotEvent>
+            value.AdvanceHeadTrackWindows()
 
-                while subscription.TryRead(&shot) do
-                    value.ObserveShot(shot)
-            | None -> ()
+            let mutable remaining = maximumEventsPerTick
+            let mutable continueProcessing = true
+            while remaining > 0 && continueProcessing do
+                if tryProcessOne value then
+                    remaining <- remaining - 1
+                else
+                    continueProcessing <- false
 
-            match nearMisses with
-            | Some subscription ->
-                let mutable nearMiss =
-                    Unchecked.defaultof<GunShotWhizzedByEvent>
-
-                while subscription.TryRead(&nearMiss) do
-                    value.ObserveNearMiss(nearMiss)
-            | None -> ()
-
-            match damages with
-            | Some subscription ->
-                let mutable damageEvent =
-                    Unchecked.defaultof<EntityDamageEvent>
-
-                while subscription.TryRead(&damageEvent) do
-                    value.ObserveDamage(damageEvent)
-            | None -> ()
-
-            value.Advance()
+            value.AdvanceHeadTrackWindows()
         | None -> ()
 
     override _.OnStopAsync(_context: ScriptStopContext) : Task =
-        match aimListener with
-        | Some listener -> listener.Dispose()
+        match aimedAt with
+        | Some subscription -> subscription.Dispose()
         | None -> ()
 
-        aimListener <- None
+        aimedAt <- None
 
         match gunShots with
         | Some subscription -> subscription.Dispose()
@@ -98,11 +191,23 @@ type PedHeadAimScript() =
 
         gunShots <- None
 
+        match bulletImpacts with
+        | Some subscription -> subscription.Dispose()
+        | None -> ()
+
+        bulletImpacts <- None
+
         match nearMisses with
         | Some subscription -> subscription.Dispose()
         | None -> ()
 
         nearMisses <- None
+
+        match meleeActions with
+        | Some subscription -> subscription.Dispose()
+        | None -> ()
+
+        meleeActions <- None
 
         match damages with
         | Some subscription -> subscription.Dispose()
@@ -115,4 +220,10 @@ type PedHeadAimScript() =
         | None -> ()
 
         runtime <- None
+
+        match diagnostics with
+        | Some value -> (value :> IDisposable).Dispose()
+        | None -> ()
+
+        diagnostics <- None
         Task.CompletedTask
