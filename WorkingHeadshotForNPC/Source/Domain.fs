@@ -1,85 +1,63 @@
-namespace PedHeadAim.Source
+namespace WorkingHeadshotForNPC.Source
 
+open System
 open System.Numerics
-open StandardGameOperations.Source
-
-[<Struct>]
-type BoneTag = private BoneTag of uint16
 
 [<RequireQualifiedAccess>]
-module BoneTag =
-    let value (BoneTag value) = value
-    let ofValue value = BoneTag value
+module internal BoneTag =
+    [<Literal>]
+    let Head = 0x796Eus
 
-    let Head = BoneTag 0x796Eus
-    let IkHead = BoneTag 0x322Cus
-    let FacialRoot = BoneTag 0xFE2Cus
-    let LeftEye = BoneTag 0x62ACus
-    let RightEye = BoneTag 0x6B52us
-    let LeftCheek = BoneTag 0x542Eus
-    let RightCheek = BoneTag 0x4B88us
-    let BrowCenter = BoneTag 0x9149us
-    let Jaw = BoneTag 0xB4A0us
-
-type internal HeadAnchorSnapshot =
-    { SkelHead: Vector3 option
-      IkHead: Vector3 option
-      FacialRoot: Vector3 option
-      LeftEye: Vector3 option
-      RightEye: Vector3 option
-      LeftCheek: Vector3 option
-      RightCheek: Vector3 option
-      BrowCenter: Vector3 option
-      Jaw: Vector3 option }
-
-type AimRelation =
-    { Shooter: Ped
-      ShooterAddress: uint64
-      Target: Ped
-      TargetAddress: uint64
-      TargetBone: BoneTag
-      SourceSequence: uint64
-      SourcePerformanceCounter: int64 }
-
-type ShotToken =
-    { Sequence: uint64
-      PerformanceCounter: int64
-      Shooter: Ped
-      ShooterAddress: uint64
-      WeaponHash: uint32
-      SourcePosition: Vector3
-      Target: Ped option
-      TargetAddress: uint64 option
-      mutable ImpactSequence: uint64 option
-      mutable ImpactPosition: Vector3 option
-      mutable HeadDamageSettled: bool }
-
-type HeadshotSettlement =
-    { ShotSequence: uint64
-      Shooter: Ped
-      Target: Ped
-      AdditionalDamage: int }
+    [<Literal>]
+    let Chest = 0x60F2us
 
 [<RequireQualifiedAccess>]
-type internal AimWindowStage =
-    | WaitingForAttackWindow
-    | Positioning
-    | HeadTrackWindow
+type internal DamageMode =
+    | OneShotMode
+    | AftermathMode
 
-[<Struct>]
-type internal AimWindowProbe =
-    { GetUpTaskActive: bool
-      FallAndGetUpTaskActive: bool
-      GunTaskActive: bool
-      VehicleGunTaskActive: bool
-      VehicleMountedWeaponTaskActive: bool
-      AimFromGroundActive: bool
-      AimGunVehicleDriveByActive: bool
-      ShootAtTargetActive: bool
-      MoveWithinAttackWindowActive: bool
-      CombatActive: bool
-      ThreatResponseActive: bool
-      WeaponInHand: bool
-      ReadyToShoot: bool
-      Ragdoll: bool
-      GettingUp: bool }
+[<RequireQualifiedAccess>]
+module internal GameValues =
+    [<Literal>]
+    let NormalAiDamage = 0.72f
+
+    [<Literal>]
+    let NormalFiringRange = 59.0f
+
+    [<Literal>]
+    let NormalSeeingRange = 60.0f
+
+    [<Literal>]
+    let MeleeDamageType = 2
+
+    [<Literal>]
+    let BulletDamageType = 3
+
+    [<Literal>]
+    let RangeWithoutLimit = 10000.0f
+
+    [<Literal>]
+    let TestWeapon = 0x22D8FE39u
+
+[<RequireQualifiedAccess>]
+module internal WeaponName =
+    let private add hash (character: char) =
+        let sum = hash + uint32 (Char.ToLowerInvariant character)
+        let mixed = sum + (sum <<< 10)
+        mixed ^^^ (mixed >>> 6)
+
+    let toHash (name: string) =
+        let sum = Seq.fold add 0u name
+        let mixed = sum + (sum <<< 3)
+        let folded = mixed ^^^ (mixed >>> 11)
+        folded + (folded <<< 15)
+
+    let isUsable (name: string) =
+        not (isNull name) &&
+        name.StartsWith("WEAPON_", StringComparison.OrdinalIgnoreCase) &&
+        name |> Seq.forall (fun character -> Char.IsAsciiLetterOrDigit character || character = '_')
+
+[<RequireQualifiedAccess>]
+module internal Vector =
+    let isFinite (value: Vector3) =
+        Single.IsFinite(value.X) && Single.IsFinite(value.Y) && Single.IsFinite(value.Z)

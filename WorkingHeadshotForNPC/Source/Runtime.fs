@@ -1,896 +1,258 @@
-namespace PedHeadAim.Source
+namespace WorkingHeadshotForNPC.Source
 
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Numerics
+open System.Reflection
+open System.Runtime.CompilerServices
+open Alloc8orStandardNatives.Source
 open LowLevelEvents.Source
 open StandardGameOperations.Source
 
 [<RequireQualifiedAccess>]
-module private ResearchTaskType =
-    [<Literal>]
-    let GetUp = 16
+module internal Warmup =
+    let private flags =
+        BindingFlags.Static ||| BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.DeclaredOnly
 
-    [<Literal>]
-    let FallAndGetUp = 19
+    let prepareMethods () =
+        for ``type`` in Assembly.GetExecutingAssembly().GetTypes() do
+            if not ``type``.ContainsGenericParameters then
+                for method in ``type``.GetMethods(flags) do
+                    if not method.IsAbstract && not method.ContainsGenericParameters then
+                        RuntimeHelpers.PrepareMethod(method.MethodHandle)
 
-    [<Literal>]
-    let VehicleMountedWeapon = 199
-
-    [<Literal>]
-    let VehicleGun = 200
-
-    [<Literal>]
-    let Gun = 290
-
-    [<Literal>]
-    let AimFromGround = 291
-
-    [<Literal>]
-    let AimGunVehicleDriveBy = 295
-
-    [<Literal>]
-    let Combat = 343
-
-    [<Literal>]
-    let ThreatResponse = 352
-
-    [<Literal>]
-    let ShootAtTarget = 356
-
-    [<Literal>]
-    let MoveWithinAttackWindow = 367
-
-[<Sealed>]
-type private AimWindowCandidate(relation: AimRelation, now: int64) =
-    member val Relation = relation with get, set
-    member val Stage = AimWindowStage.WaitingForAttackWindow with get, set
-    member val LastTouched = now with get, set
-    member val LastProbe : AimWindowProbe option = None with get, set
-    member val HeadTargetApplied = false with get, set
-    member val LastRefreshSucceeded = false with get, set
-    member val TargetAvailable = true with get, set
-    member val TargetGeneration = 1 with get, set
-
-[<Struct>]
-type private WindowShotProof =
-    { ShotSequence: uint64
-      ShooterAddress: uint64
-      Target: Ped
-      TargetAddress: uint64
-      WeaponHash: uint32
-      ProbeHeadAnchors: bool }
+    let gameReads (game: IStandardGameOperations) : (Ped -> unit) list =
+        [ fun ped -> game.Peds.IsTaskActive(ped, 290) |> ignore
+          fun ped ->
+              let mutable target = Ped(0)
+              game.Combat.TryGetTarget(ped, &target) |> ignore
+          fun ped -> game.Combat.IsFacingTarget(ped, ped, 1.0f) |> ignore
+          fun ped ->
+              let mutable gun = Vector3.Zero
+              if game.Ballistics.TryGetGunPosition(ped, &gun) then
+                  game.Ballistics.IsPathBlocked(gun, gun + Vector3.UnitZ, false) |> ignore
+          fun ped ->
+              let mutable head = Vector3.Zero
+              game.Ballistics.TryGetPedBonePosition(ped, BoneTag.Head, &head) |> ignore
+          fun ped -> game.Weapons.GetDamageType(game.Weapons.GetSelectedWeapon(ped)) |> ignore
+          fun ped ->
+              let mutable range = 0.0f
+              game.Weapons.TryGetCurrentMaximumRange(ped, &range) |> ignore
+          fun ped -> game.Weapons.IsWeaponInHand(ped) |> ignore
+          fun ped -> game.Weapons.IsReadyToShoot(ped) |> ignore
+          fun ped -> game.Peds.IsReloading(ped) |> ignore
+          fun ped -> game.Peds.IsInControl(ped) |> ignore ]
 
 [<Sealed>]
 type internal PedHeadAimRuntime(
-    peds: IPedOperations,
-    combat: ICombatOperations,
-    ballistics: IBallisticOperations,
-    weapons: IWeaponOperations,
-    damage: IDamageOperations,
+    game: IStandardGameOperations,
+    timeline: IShotTimeline,
     configuration: HeadshotConfiguration,
-    diagnostics: LongRangeDiagnostics) =
+    log: HeadshotLog) =
 
-    let aims = AimRelationStore(peds, ballistics)
-    let shots = ShotLedger()
-    let candidates = Dictionary<int, AimWindowCandidate>()
-    let removals = ResizeArray<int>()
-    let pendingWindowShots = Dictionary<int, ResizeArray<WindowShotProof>>()
-    let candidateLifetimeTicks = Stopwatch.Frequency * 15L
-    let targetEvidenceLifetimeTicks = Stopwatch.Frequency / 4L
+    let playerInterval = TimeSpan.FromMilliseconds 250.0
+    let brawlDelay = TimeSpan.FromMilliseconds 500.0
+    let updates = new LowLevelEventDemand<ShotUpdate>(timeline.SubscribeShots(2048))
+    let damage = new HeadshotDamage(game, timeline, configuration, log.Message)
+    let report = HeadshotReport(game, log.Message)
+    let headAim = HeadAim(game, configuration.HeadTargetRatio)
+    let aimAgain (shooter: Ped) (target: Ped) cause =
+        if headAim.IsUsingGun shooter && headAim.TryMove(shooter, target) then
+            report.Moved(shooter.Value, target.Value, cause)
+    let longRange = LongRangeFire(game, configuration.WeaponsWithoutMaxRange, aimAgain, (fun shooter target -> headAim.IsMoved(shooter, target.Value)), log.Message)
+    let threats = Dictionary<int, int>()
+    let mutable nextPlayerCheckAt = TimeSpan.Zero
+    let mutable livingPlayer = 0
+    let mutable started = false
+    let mutable brawl: struct (TimeSpan * single * uint32 * single) voption = ValueNone
+    let mutable warmups = Warmup.gameReads game
 
-    let probe (shooter: Ped) =
-        { GetUpTaskActive = peds.IsTaskActive(shooter, ResearchTaskType.GetUp)
-          FallAndGetUpTaskActive = peds.IsTaskActive(shooter, ResearchTaskType.FallAndGetUp)
-          GunTaskActive = peds.IsTaskActive(shooter, ResearchTaskType.Gun)
-          VehicleGunTaskActive = peds.IsTaskActive(shooter, ResearchTaskType.VehicleGun)
-          VehicleMountedWeaponTaskActive = peds.IsTaskActive(shooter, ResearchTaskType.VehicleMountedWeapon)
-          AimFromGroundActive = peds.IsTaskActive(shooter, ResearchTaskType.AimFromGround)
-          AimGunVehicleDriveByActive = peds.IsTaskActive(shooter, ResearchTaskType.AimGunVehicleDriveBy)
-          ShootAtTargetActive = peds.IsTaskActive(shooter, ResearchTaskType.ShootAtTarget)
-          MoveWithinAttackWindowActive = peds.IsTaskActive(shooter, ResearchTaskType.MoveWithinAttackWindow)
-          CombatActive = peds.IsTaskActive(shooter, ResearchTaskType.Combat)
-          ThreatResponseActive = peds.IsTaskActive(shooter, ResearchTaskType.ThreatResponse)
-          WeaponInHand = weapons.IsWeaponInHand(shooter)
-          ReadyToShoot = weapons.IsReadyToShoot(shooter)
-          Ragdoll = peds.IsRagdoll(shooter)
-          GettingUp = peds.IsGettingUp(shooter) }
+    let isFighting (shooter: Ped) opponent =
+        opponent <> 0 && opponent <> shooter.Value &&
+        StandardNatives.IS_PED_IN_COMBAT(
+            Alloc8orStandardNatives.Source.Ped(shooter.Value),
+            Alloc8orStandardNatives.Source.Ped(opponent))
 
-    let hasActiveAimOrFirePath (currentProbe: AimWindowProbe) =
-        currentProbe.GunTaskActive ||
-        currentProbe.VehicleGunTaskActive ||
-        currentProbe.VehicleMountedWeaponTaskActive ||
-        currentProbe.AimFromGroundActive ||
-        currentProbe.AimGunVehicleDriveByActive ||
-        currentProbe.ShootAtTargetActive ||
-        currentProbe.MoveWithinAttackWindowActive
-
-    let stageName stage =
-        match stage with
-        | AimWindowStage.WaitingForAttackWindow -> "WAITING"
-        | AimWindowStage.Positioning -> "POSITIONING"
-        | AimWindowStage.HeadTrackWindow -> "HEAD_TRACK_WINDOW"
-
-    let resetHeadLatch (candidate: AimWindowCandidate) =
-        candidate.HeadTargetApplied <- false
-        candidate.LastRefreshSucceeded <- false
-
-    let tryGetBonePosition (target: Ped) (bone: BoneTag) =
-        let mutable position = Vector3.Zero
-        if ballistics.TryGetPedBonePosition(target, BoneTag.value bone, &position) then
-            Some position
+    let findTarget (shooter: Ped) =
+        let mutable target = Ped(0)
+        if game.Combat.TryGetTarget(shooter, &target) then
+            target
         else
-            None
+            let threat = match threats.TryGetValue(shooter.Value) with | true, person -> person | _ -> 0
+            if isFighting shooter threat then Ped(threat)
+            elif isFighting shooter livingPlayer then Ped(livingPlayer)
+            else Ped(0)
 
-    let tryClosestPointOnForwardRay
-        (startPoint: Vector3)
-        (directionPoint: Vector3)
-        (point: Vector3) =
-
-        let path = directionPoint - startPoint
-        let lengthSquared = path.LengthSquared()
-
-        if not (Single.IsFinite(lengthSquared)) ||
-           lengthSquared <= 0.000001f then
-            None
+    let move handle named isUsingGun cause now =
+        let shooter = Ped(handle)
+        if named <> 0 && named <> handle then threats[handle] <- named
+        if handle = 0 || handle = livingPlayer || not (game.Peds.IsLivingHuman(shooter)) then ()
+        elif not (game.Peds.IsInControl(shooter)) then
+            let target = if named <> 0 && named <> handle then Ped(named) else findTarget shooter
+            if configuration.AllowAlternativeFirepower && target.Value <> 0 && game.Peds.IsLivingHuman(target) then
+                longRange.Engage(shooter, target)
+        elif not isUsingGun && (headAim.IsMoved(shooter, named) || not (headAim.IsUsingGun shooter)) then
+            if configuration.AllowAlternativeFirepower then
+                let target =
+                    match findTarget shooter with
+                    | found when found.Value <> 0 -> found
+                    | _ -> match threats.TryGetValue(handle) with | true, person -> Ped(person) | _ -> Ped(0)
+                if target.Value <> 0 && target.Value <> handle && game.Peds.IsLivingHuman(target) then
+                    longRange.EngageFar(shooter, target)
         else
-            let rawScale =
-                Vector3.Dot(point - startPoint, path) / lengthSquared
+            if configuration.AllowAlternativeFirepower then longRange.Extend shooter
+            let target = if named <> 0 && named <> handle then Ped(named) else findTarget shooter
+            if target.Value <> 0 && game.Entities.IsValid(target) && headAim.TryMove(shooter, target) then
+                damage.Apply now
+                report.Moved(handle, target.Value, cause)
+                if configuration.AllowAlternativeFirepower then longRange.Engage(shooter, target)
 
-            if not (Single.IsFinite(rawScale)) then
-                None
-            else
-                let scale = MathF.Max(rawScale, 0.0f)
-                let closestPoint = startPoint + path * scale
+    let provoke person attacker cause now =
+        if person <> 0 && person <> livingPlayer then
+            if attacker <> 0 then threats[person] <- attacker
+            move person 0 false cause now
 
-                if Single.IsFinite(closestPoint.X) &&
-                   Single.IsFinite(closestPoint.Y) &&
-                   Single.IsFinite(closestPoint.Z) then
-                    Some(scale, closestPoint)
-                else
-                    None
-
-    let tryGetHeadFrame (target: Ped) =
-        let mutable frame = Unchecked.defaultof<PedBoneFrameMeasurement>
-        if ballistics.TryGetPedBoneFrame(
-            target,
-            BoneTag.value BoneTag.Head,
-            &frame) then
-            Some frame
-        else
-            None
-
-    let tryGetPedLocalPosition (target: Ped) (worldPosition: Vector3) =
-        let mutable localPosition = Vector3.Zero
-        if ballistics.TryGetPedLocalPosition(
-            target,
-            worldPosition,
-            &localPosition) then
-            Some localPosition
-        else
-            None
-
-    let tryGetVehicleLocalPosition (target: Vehicle) (worldPosition: Vector3) =
-        let mutable localPosition = Vector3.Zero
-        if target.Value <> 0 &&
-           ballistics.TryGetVehicleLocalPosition(
-               target,
-               worldPosition,
-               &localPosition) then
-            Some localPosition
-        else
-            None
-
-    let captureHeadAnchors (target: Ped) =
-        { SkelHead = tryGetBonePosition target BoneTag.Head
-          IkHead = tryGetBonePosition target BoneTag.IkHead
-          FacialRoot = tryGetBonePosition target BoneTag.FacialRoot
-          LeftEye = tryGetBonePosition target BoneTag.LeftEye
-          RightEye = tryGetBonePosition target BoneTag.RightEye
-          LeftCheek = tryGetBonePosition target BoneTag.LeftCheek
-          RightCheek = tryGetBonePosition target BoneTag.RightCheek
-          BrowCenter = tryGetBonePosition target BoneTag.BrowCenter
-          Jaw = tryGetBonePosition target BoneTag.Jaw }
-
-    let removeCandidate shooterHandle =
-        candidates.Remove(shooterHandle) |> ignore
-
-
-    let rememberWindowShot shooterHandle (proof: WindowShotProof) =
-        let bucket =
-            match pendingWindowShots.TryGetValue(shooterHandle) with
-            | true, existing -> existing
-            | _ ->
-                let created = ResizeArray<WindowShotProof>()
-                pendingWindowShots.Add(shooterHandle, created)
-                created
-
-        bucket.Add(proof)
-        while bucket.Count > 16 do
-            bucket.RemoveAt(0)
-
-    let tryTakeWindowShot (event: BulletImpactEvent) =
-        match pendingWindowShots.TryGetValue(event.ShooterHandle) with
-        | false, _ -> None
-        | true, bucket ->
-            let mutable index = bucket.Count - 1
-            let mutable matched : WindowShotProof option = None
-
-            while index >= 0 && Option.isNone matched do
-                let proof = bucket[index]
-                if proof.ShooterAddress = event.ShooterAddress &&
-                   proof.ShotSequence < event.Sequence &&
-                   (proof.WeaponHash = 0u ||
-                    event.WeaponHash = 0u ||
-                    proof.WeaponHash = event.WeaponHash) then
-                    matched <- Some proof
-                    bucket.RemoveAt(index)
-                else
-                    index <- index - 1
-
-            if bucket.Count = 0 then
-                pendingWindowShots.Remove(event.ShooterHandle) |> ignore
-
-            matched
-
-    let recordProbeIfChanged (candidate: AimWindowCandidate) (currentProbe: AimWindowProbe) =
-        if candidate.LastProbe <> Some currentProbe then
-            candidate.LastProbe <- Some currentProbe
-            diagnostics.RecordAimWindowProbe(
-                stageName candidate.Stage,
-                "ProbeChanged",
-                candidate.Relation,
-                currentProbe)
-
-    let openHeadTrackWindow (candidate: AimWindowCandidate) (currentProbe: AimWindowProbe) reason =
-        candidate.Stage <- AimWindowStage.HeadTrackWindow
-        resetHeadLatch candidate
-        diagnostics.RecordAimWindowProbe(
-            "WINDOW_OPEN",
-            reason,
-            candidate.Relation,
-            currentProbe)
-
-    let closeHeadTrackWindow (candidate: AimWindowCandidate) (currentProbe: AimWindowProbe) reason nextStage =
-        if candidate.Stage = AimWindowStage.HeadTrackWindow then
-            diagnostics.RecordAimWindowProbe(
-                "WINDOW_CANCELLED",
-                reason,
-                candidate.Relation,
-                currentProbe)
-        candidate.Stage <- nextStage
-        resetHeadLatch candidate
-
-    let applyHeadTarget (candidate: AimWindowCandidate) (reason: string) =
-        let relation = candidate.Relation
-        let mutable head = Vector3.Zero
-        let hasHead =
-            ballistics.TryGetPedBonePosition(
-                relation.Target,
-                BoneTag.value relation.TargetBone,
-                &head)
-
-        let chest = peds.GetChestPosition(relation.Target)
-
-        let fail failureReason =
-            if candidate.LastRefreshSucceeded || not candidate.HeadTargetApplied then
-                diagnostics.RecordHeadTarget(
-                    "TARGET_FAILED",
-                    failureReason,
-                    relation,
-                    chest,
-                    head)
-
-            candidate.LastRefreshSucceeded <- false
-            false
-
-        if not hasHead then
-            fail "HeadBoneUnavailable"
-        else
-            let target =
-                chest + (head - chest) * configuration.HeadTargetRatio
-
-            match aims.TryRetargetHead(relation, chest, target) with
-            | Some measurement ->
-                diagnostics.RecordHeadTargetMeasurement(
-                    "TARGET_APPLIED",
-                    reason,
-                    relation,
-                    measurement.Strategy.ToString(),
-                    measurement.TargetVehicle.Value,
-                    chest,
-                    head,
-                    measurement.ReferenceOffset,
-                    measurement.DesiredOffset,
-                    measurement.TargetOffset,
-                    measurement.TargetWorldPosition)
-
-                candidate.HeadTargetApplied <- true
-                candidate.LastRefreshSucceeded <- true
-                true
-            | Option.None ->
-                fail "GunTaskRetargetFailed"
-
-    let updateCandidateRelation
-        (reason: string)
-        (candidate: AimWindowCandidate)
-        (relation: AimRelation) =
-
-        let oldTarget = candidate.Relation.Target.Value
-        let targetChanged = oldTarget <> relation.Target.Value
-        candidate.Relation <- relation
-        candidate.LastTouched <- Stopwatch.GetTimestamp()
-
-        if targetChanged then
-            candidate.TargetGeneration <- candidate.TargetGeneration + 1
-            candidate.TargetAvailable <- true
-            resetHeadLatch candidate
-            diagnostics.RecordTargetRelation(
-                "TRANSITION",
-                reason,
-                relation.Shooter.Value,
-                relation.ShooterAddress,
-                oldTarget,
-                relation.Target.Value,
-                candidate.TargetGeneration,
-                stageName candidate.Stage)
-
-            if candidate.Stage = AimWindowStage.HeadTrackWindow then
-                applyHeadTarget candidate "TargetTransition" |> ignore
-        elif not candidate.TargetAvailable then
-            candidate.TargetAvailable <- true
-            resetHeadLatch candidate
-            diagnostics.RecordTargetRelation(
-                "ACQUIRED",
-                reason,
-                relation.Shooter.Value,
-                relation.ShooterAddress,
-                0,
-                relation.Target.Value,
-                candidate.TargetGeneration,
-                stageName candidate.Stage)
-
-            if candidate.Stage = AimWindowStage.HeadTrackWindow then
-                applyHeadTarget candidate "TargetAcquired" |> ignore
-
-    let markTargetUnavailable reason (candidate: AimWindowCandidate) =
-        if candidate.TargetAvailable then
-            candidate.TargetAvailable <- false
-            diagnostics.RecordTargetRelation(
-                "GAP",
-                reason,
-                candidate.Relation.Shooter.Value,
-                candidate.Relation.ShooterAddress,
-                candidate.Relation.Target.Value,
-                0,
-                candidate.TargetGeneration,
-                stageName candidate.Stage)
-
-    let resolveGameTargetRelation (relation: AimRelation) =
-        let mutable combatTarget = Ped(0)
-        let hasCombatTarget =
-            combat.TryGetTarget(relation.Shooter, &combatTarget) &&
-            combatTarget.Value <> 0 &&
-            combatTarget.Value <> relation.Shooter.Value &&
-            peds.IsLivingHuman(combatTarget)
-
-        if hasCombatTarget && combatTarget.Value <> relation.Target.Value then
-            { relation with
-                Target = combatTarget
-                TargetAddress = 0UL
-                TargetBone = BoneTag.Head
-                SourcePerformanceCounter = Stopwatch.GetTimestamp() }
-        else
-            relation
-
-    let trackRelation reason (relation: AimRelation) =
-        let resolved = resolveGameTargetRelation relation
-        let now = Stopwatch.GetTimestamp()
-
-        match candidates.TryGetValue(resolved.Shooter.Value) with
-        | true, candidate
-            when candidate.Relation.ShooterAddress = resolved.ShooterAddress ->
-            updateCandidateRelation reason candidate resolved
-        | _ ->
-            let candidate = AimWindowCandidate(resolved, now)
-            candidates[resolved.Shooter.Value] <- candidate
-            let currentProbe = probe resolved.Shooter
-            candidate.LastProbe <- Some currentProbe
-            diagnostics.RecordTargetRelation(
-                "ACQUIRED",
-                reason,
-                resolved.Shooter.Value,
-                resolved.ShooterAddress,
-                0,
-                resolved.Target.Value,
-                candidate.TargetGeneration,
-                stageName candidate.Stage)
-            diagnostics.RecordAimWindowProbe(
-                "CANDIDATE",
-                reason,
-                resolved,
-                currentProbe)
-
-    member _.ObserveAim(event: GunAimedAtEvent) =
-        diagnostics.RecordEvent(
-            "GunAimedAt",
-            event.Sequence,
-            event.ShooterHandle,
-            event.ShooterAddress,
-            event.VictimHandle,
-            event.VictimAddress,
-            0u)
-
-        match aims.Observe(event) with
-        | Some relation ->
-            trackRelation "GunAimedAt" relation
-            Some relation
-        | None ->
-            None
-
-    member _.ObserveNearMiss(event: GunShotWhizzedByEvent) =
-        diagnostics.RecordEvent(
-            "GunShotWhizzedBy",
-            event.Sequence,
-            event.ShooterHandle,
-            event.ShooterAddress,
-            event.VictimHandle,
-            event.VictimAddress,
-            0u)
-
-        match aims.ObserveNearMiss(event) with
-        | Some relation -> trackRelation "GunShotWhizzedBy" relation
-        | None -> ()
-
-    member _.ObserveShot(event: GunShotEvent) =
-        diagnostics.RecordEvent(
-            "GunShot",
-            event.Sequence,
-            event.ShooterHandle,
-            event.ShooterAddress,
-            0,
-            0UL,
-            event.WeaponHash)
-
-        let shooter = Ped(event.ShooterHandle)
-        let player = peds.GetPlayerPed()
-        let npcShooter =
-            shooter.Value <> 0 &&
-            (player.Value = 0 || shooter.Value <> player.Value)
-
-        if npcShooter then
-            match candidates.TryGetValue(shooter.Value) with
-            | true, candidate ->
-                let shotProbe = probe shooter
-
-                diagnostics.RecordAimWindowProbe(
-                    "SHOT_PROBE",
-                    "GunShot",
-                    candidate.Relation,
-                    shotProbe)
-
-                if candidate.Stage = AimWindowStage.HeadTrackWindow &&
-                   candidate.HeadTargetApplied then
-                    diagnostics.RecordWindowShot(
-                        (if candidate.TargetAvailable then
-                             "SHOT_IN_WINDOW"
-                         else
-                             "SHOT_HELD_CORRECTION"),
-                        candidate.Relation,
-                        event.Sequence,
-                        event.WeaponHash)
-
-                    rememberWindowShot
-                        shooter.Value
-                        { ShotSequence = event.Sequence
-                          ShooterAddress = event.ShooterAddress
-                          Target = candidate.Relation.Target
-                          TargetAddress = candidate.Relation.TargetAddress
-                          WeaponHash = event.WeaponHash
-                          ProbeHeadAnchors = false }
-
-                elif candidate.Stage = AimWindowStage.HeadTrackWindow &&
-                     shotProbe.VehicleMountedWeaponTaskActive then
-                    diagnostics.RecordWindowShot(
-                        "SHOT_OBSERVED_UNMODIFIED",
-                        candidate.Relation,
-                        event.Sequence,
-                        event.WeaponHash)
-
-                    rememberWindowShot
-                        shooter.Value
-                        { ShotSequence = event.Sequence
-                          ShooterAddress = event.ShooterAddress
-                          Target = candidate.Relation.Target
-                          TargetAddress = candidate.Relation.TargetAddress
-                          WeaponHash = event.WeaponHash
-                          ProbeHeadAnchors = true }
-
-                elif candidate.Stage = AimWindowStage.HeadTrackWindow &&
-                     not candidate.TargetAvailable then
-                    diagnostics.RecordWindowShot(
-                        "SHOT_TARGET_UNAVAILABLE",
-                        candidate.Relation,
-                        event.Sequence,
-                        event.WeaponHash)
-                else
-                    diagnostics.RecordWindowShot(
-                        "SHOT_OUTSIDE_WINDOW",
-                        candidate.Relation,
-                        event.Sequence,
-                        event.WeaponHash)
-
-                candidate.LastTouched <- Stopwatch.GetTimestamp()
-            | _ -> ()
-
-            let relation =
-                match candidates.TryGetValue(shooter.Value) with
-                | true, candidate
-                    when (candidate.TargetAvailable || candidate.HeadTargetApplied) &&
-                         candidate.Relation.ShooterAddress = event.ShooterAddress &&
-                         peds.IsLivingHuman(candidate.Relation.Target) ->
-                    Some candidate.Relation
-                | _ ->
-                    aims.TryGet(shooter)
-
-            let fallbackTarget =
-                relation |> Option.map (fun value -> value.Target)
-
-            shots.Observe(event, relation, fallbackTarget)
-
-    member _.ObserveImpact(event: BulletImpactEvent) =
-        let matched = shots.ObserveImpact(event)
-        diagnostics.RecordImpact(event, matched)
-
-        match tryTakeWindowShot event with
-        | Some proof when peds.IsLivingHuman(proof.Target) ->
-            let anchors = captureHeadAnchors proof.Target
-
-            match anchors.SkelHead with
-            | Some head ->
-                let chest = peds.GetChestPosition(proof.Target)
-                diagnostics.RecordWindowImpact(
-                    proof.ShotSequence,
-                    event.Sequence,
-                    event.ShooterHandle,
-                    proof.Target.Value,
-                    event.SourcePosition,
-                    event.ImpactPosition,
-                    head,
-                    chest)
-            | None -> ()
-
-            if proof.ProbeHeadAnchors then
-                let targetVehicle = peds.GetCurrentVehicle(proof.Target)
-                diagnostics.RecordHeadAnchorProbe(
-                    proof.ShotSequence,
-                    event.Sequence,
-                    event.ShooterHandle,
-                    proof.Target.Value,
-                    targetVehicle.Value,
-                    event.SourcePosition,
-                    event.ImpactPosition,
-                    anchors)
-
-                match anchors.SkelHead with
-                | Some headWorld ->
-                    match tryClosestPointOnForwardRay
-                        event.SourcePosition
-                        event.ImpactPosition
-                        headWorld with
-                    | Some(_, rayClosest) ->
-                        let headFrame = tryGetHeadFrame proof.Target
-                        let headPedLocal =
-                            tryGetPedLocalPosition proof.Target headWorld
-                        let rayPedLocal =
-                            tryGetPedLocalPosition proof.Target rayClosest
-                        let headVehicleLocal =
-                            tryGetVehicleLocalPosition targetVehicle headWorld
-                        let rayVehicleLocal =
-                            tryGetVehicleLocalPosition targetVehicle rayClosest
-
-                        diagnostics.RecordAimReferenceProbe(
-                            proof.ShotSequence,
-                            event.Sequence,
-                            event.ShooterHandle,
-                            proof.Target.Value,
-                            targetVehicle.Value,
-                            event.SourcePosition,
-                            event.ImpactPosition,
-                            headWorld,
-                            headFrame,
-                            headPedLocal,
-                            rayPedLocal,
-                            headVehicleLocal,
-                            rayVehicleLocal)
-                    | None -> ()
-                | None -> ()
+    let observe (update: ShotUpdate) now =
+        log.Update update
+        match update.Stage with
+        | ShotStage.GunTaskStarted -> move update.ShooterHandle 0 true "it starts to use its gun" now
+        | ShotStage.Drawn ->
+            move update.ShooterHandle 0 false "it shows its gun or answers a threat" now
+            let shooter = Ped(update.ShooterHandle)
+            if configuration.AllowAlternativeFirepower && shooter.Value <> 0 && shooter.Value <> livingPlayer &&
+               game.Peds.IsLivingHuman(shooter) then
+                longRange.Drawn shooter
+        | ShotStage.Fired ->
+            longRange.Fired(update.ShooterHandle, update.WeaponHash)
+            if configuration.LogEnabled && update.ShooterHandle <> livingPlayer then report.Fired update.ShooterHandle
+            move update.ShooterHandle 0 true "it fired" now
+        | ShotStage.Aimed ->
+            move update.ShooterHandle update.VictimHandle false "it aims" now
+            provoke update.VictimHandle update.ShooterHandle "it was aimed at" now
+        | ShotStage.Impact ->
+            if configuration.LogEnabled && not (isNull update.Shot) && update.ShooterHandle <> livingPlayer then
+                report.Landed(update.ShooterHandle, update.Position, update.Shot)
+        | ShotStage.NearMiss ->
+            if not (headAim.IsMoved(Ped(update.ShooterHandle), 0)) && isFighting (Ped(update.ShooterHandle)) update.VictimHandle then
+                move update.ShooterHandle update.VictimHandle false "its bullet passed its target" now
+            provoke update.VictimHandle update.ShooterHandle "a bullet passed it" now
+        | ShotStage.Damaged ->
+            let victim = Ped(update.VictimHandle)
+            let bone =
+                if (configuration.LogEnabled || damage.IsAftermath) && victim.Value <> 0 && not (isNull update.Hit) then
+                    update.Hit.ReadBone(fun () ->
+                        let mutable bone = 0us
+                        if game.Peds.TryConsumeLastDamageBone(victim, &bone) then bone else 0us)
+                else 0us
+            if bone <> 0us && not (isNull update.Shot) && update.ShooterHandle <> livingPlayer then
+                if configuration.LogEnabled then
+                    report.Damaged(update.ShooterHandle, update.VictimHandle, update.VictimHandle = livingPlayer, update.Shot, bone)
+                if bone = BoneTag.Head then damage.HeadHit(Ped(update.ShooterHandle), victim, update.WeaponHash, update.Shot)
+            provoke update.VictimHandle update.ShooterHandle "it was hit" now
         | _ -> ()
 
-    member _.ObserveMelee(event: MeleeActionEvent) =
-        shots.ObserveMelee(event)
-        diagnostics.RecordMelee(event)
+    let watchPlayer now =
+        if now >= nextPlayerCheckAt then
+            nextPlayerCheckAt <- now + playerInterval
+            let player = game.Peds.GetPlayerPed()
+            let living = if game.Peds.IsLivingHuman(player) then player.Value else 0
+            if living <> livingPlayer then
+                livingPlayer <- living
+                if living <> 0 then
+                    damage.PlayerReturned now
+                    log.Message $"The player is ready: {living}. {damage.Describe}."
+        damage.Advance now
 
-    member _.ObserveDamage(event: EntityDamageEvent) =
-        diagnostics.RecordDamage(
-            event.Sequence,
-            event.CulpritHandle,
-            event.CulpritAddress,
-            event.VictimHandle,
-            event.VictimAddress,
-            event.WeaponHash,
-            event.BaseDamage)
+    let attack (shooter: Ped) (target: Ped) =
+        threats[shooter.Value] <- target.Value
+        Combat.start shooter target
+        if configuration.AllowAlternativeFirepower then longRange.EngageFar(shooter, target)
 
-        let victim = Ped(event.VictimHandle)
-        let mutable boneTag = 0us
-        let boneAvailable =
-            event.VictimHandle <> 0 &&
-            peds.TryConsumeLastDamageBone(victim, &boneTag)
+    let startBrawl radius weapon apart =
+        let center = game.Entities.GetPosition(game.Peds.GetPlayerPed())
+        let people =
+            game.Peds.CapturePopulation().Peds.ToArray()
+            |> Array.filter (fun ped -> ped.Value <> livingPlayer && game.Peds.IsLivingHuman(ped))
+            |> Array.map (fun ped -> ped, game.Entities.GetPosition(ped))
+            |> Array.filter (fun (_, position) -> Vector3.Distance(position, center) <= radius)
+        if people.Length < 2 then
+            log.Message $"StartBrawl: fewer than two people are within {radius:F0} m."
+        else
+            let pairs =
+                [| for shooter, position in people do
+                       let others =
+                           people
+                           |> Array.filter (fun (other, away) ->
+                               other.Value <> shooter.Value && Vector3.Distance(position, away) >= apart)
+                       if others.Length <> 0 then
+                           shooter, others |> Array.minBy (fun (_, away) -> Vector3.DistanceSquared(position, away)) |> fst |]
+            for shooter, target in pairs do
+                let ped = Alloc8orStandardNatives.Source.Ped(shooter.Value)
+                StandardNatives.GIVE_WEAPON_TO_PED(ped, weapon, 500, false, true)
+                StandardNatives.SET_PED_COMBAT_ATTRIBUTES(ped, 46, true)
+                StandardNatives.SET_PED_FLEE_ATTRIBUTES(ped, 0, false)
+                attack shooter target
+            log.Message $"StartBrawl: {pairs.Length} of {people.Length} people are fighting, at least {apart:F0} m apart."
 
-        let isHead =
-            boneAvailable &&
-            boneTag = BoneTag.value BoneTag.Head
+    let warmUp () =
+        match warmups with
+        | read :: rest when livingPlayer <> 0 ->
+            warmups <- rest
+            read (Ped(livingPlayer))
+        | _ -> ()
 
-        diagnostics.RecordDamageBoneClassification(
-            event.Sequence,
-            event.VictimHandle,
-            boneAvailable,
-            boneTag,
-            isHead)
+    let reportWhiteList () =
+        for KeyValue(weapon, name) in configuration.WeaponsWithoutMaxRange do
+            log.Message(
+                if StandardNatives.IS_WEAPON_VALID(weapon) then $"{name} (0x{weapon:X8}) ignores its maximum range."
+                else $"{name} is not a weapon of this game, it is not used.")
 
-        if event.VictimHandle <> 0 &&
-           event.CulpritHandle <> 0 &&
-           event.VictimAddress <> 0UL &&
-           event.CulpritAddress <> 0UL then
-            match aims.ConfirmDamageTarget(event) with
-            | Some relation -> trackRelation "DamageConfirm" relation
-            | None -> ()
+    let requireLiving (ped: Ped) =
+        if not (game.Peds.IsLivingHuman(ped)) then invalidOp $"{ped.Value} is not a living person."
 
-            match aims.ObserveThreat(event) with
-            | Some relation -> trackRelation "DamageThreat" relation
-            | None -> ()
+    member _.Advance(now: TimeSpan) =
+        if not started then
+            started <- true
+            damage.Apply now
+            reportWhiteList ()
+        watchPlayer now
+        warmUp ()
+        let mutable update = Unchecked.defaultof<ShotUpdate>
+        while updates.TryRead(&update) do observe update now
+        longRange.Advance now
+        match brawl with
+        | ValueSome struct (at, radius, weapon, apart) when now >= at ->
+            brawl <- ValueNone
+            startBrawl radius weapon apart
+        | _ -> ()
 
-            let culprit = Ped(event.CulpritHandle)
-            let player = peds.GetPlayerPed()
+    member _.AttackHead(shooter: Ped, target: Ped) =
+        requireLiving shooter
+        requireLiving target
+        if shooter.Value = target.Value || shooter.Value = livingPlayer then invalidOp "The shooter must be an NPC other than the target."
+        attack shooter target
+        $"{shooter.Value} attacks {target.Value}. Its aim moves to the head when it uses its gun."
 
-            let npcShooter =
-                culprit.Value <> victim.Value &&
-                peds.IsLivingHuman(culprit) &&
-                (player.Value = 0 || culprit.Value <> player.Value)
+    member _.Report = String.Join("\n", report.Summary, damage.Summary, longRange.Summary)
 
-            if npcShooter && peds.IsHuman(victim) && isHead then
-                let weaponHash = event.WeaponHash
+    member _.StartBrawl(radius: single, weapon: uint32, apart: single, now: TimeSpan) =
+        if not (StandardNatives.IS_WEAPON_VALID(weapon)) then invalidOp "Unknown weapon."
+        game.Peds.CapturePopulation() |> ignore
+        brawl <- ValueSome(struct (now + brawlDelay, radius, weapon, apart))
+        $"The people within {radius:F0} m get a gun and fight. Type HeadshotReport to see the result."
 
-                if weaponHash = 0u ||
-                   weapons.GetDamageType(weaponHash) <> HeadshotDamage.BulletDamageType then
-                    diagnostics.RecordHeadshotDecision(
-                        "REJECTED",
-                        "NotBulletDamage",
-                        event.Sequence,
-                        0UL,
-                        0UL,
-                        event.CulpritHandle,
-                        event.VictimHandle,
-                        weaponHash,
-                        0.0f,
-                        configuration.HeadshotMultiplier,
-                        0,
-                        "ConfigurationFallback",
-                        "None")
-                else
-                    let claimedShot = shots.TryClaim(event)
-                    let shotSequence, impactSequence =
-                        match claimedShot with
-                        | Some shot ->
-                            shot.Sequence,
-                            defaultArg shot.ImpactSequence 0UL
-                        | None ->
-                            0UL, 0UL
+    member _.FireAtHead(shooter: Ped, target: Ped) =
+        if not configuration.AllowAlternativeFirepower then invalidOp "AllowAlternativeFirepower is false."
+        requireLiving shooter
+        requireLiving target
+        longRange.FireOnce(shooter, target)
+        $"{shooter.Value} fires at the head of {target.Value}."
 
-                    let mutable weaponDamage = 0.0f
-                    let baseDamage =
-                        if Single.IsFinite(event.BaseDamage) &&
-                           event.BaseDamage > 0.0f then
-                            Some(event.BaseDamage, "Event")
-                        elif weapons.TryGetDamage(weaponHash, &weaponDamage, 0u) then
-                            Some(weaponDamage, "Weapon")
-                        else
-                            None
-
-                    match baseDamage with
-                    | Some(resolvedBaseDamage, baseDamageSource) ->
-                        match
-                            HeadshotDamage.tryCalculateAdditionalDamage
-                                configuration.HeadshotMultiplier
-                                resolvedBaseDamage
-                        with
-                        | Some additionalDamage ->
-                            damage.ApplyPedHealthDamage(victim, additionalDamage)
-                            diagnostics.RecordHeadshotDecision(
-                                "APPLIED",
-                                "NpcBulletHead",
-                                event.Sequence,
-                                shotSequence,
-                                impactSequence,
-                                event.CulpritHandle,
-                                event.VictimHandle,
-                                weaponHash,
-                                resolvedBaseDamage,
-                                configuration.HeadshotMultiplier,
-                                additionalDamage,
-                                "ConfigurationFallback",
-                                baseDamageSource)
-                        | None ->
-                            diagnostics.RecordHeadshotDecision(
-                                "REJECTED",
-                                "AdditionalDamageUnavailable",
-                                event.Sequence,
-                                shotSequence,
-                                impactSequence,
-                                event.CulpritHandle,
-                                event.VictimHandle,
-                                weaponHash,
-                                resolvedBaseDamage,
-                                configuration.HeadshotMultiplier,
-                                0,
-                                "ConfigurationFallback",
-                                baseDamageSource)
-                    | None ->
-                        diagnostics.RecordHeadshotDecision(
-                            "REJECTED",
-                            "BaseDamageUnavailable",
-                            event.Sequence,
-                            shotSequence,
-                            impactSequence,
-                            event.CulpritHandle,
-                            event.VictimHandle,
-                            weaponHash,
-                            0.0f,
-                            configuration.HeadshotMultiplier,
-                            0,
-                            "ConfigurationFallback",
-                            "None")
-
-    member _.AdvanceHeadTrackWindows() =
-        if candidates.Count <> 0 then
-            let now = Stopwatch.GetTimestamp()
-            removals.Clear()
-
-            for KeyValue(shooterHandle, candidate) in candidates do
-                let shooter = candidate.Relation.Shooter
-
-                if not (peds.IsLivingHuman(shooter)) then
-                    removals.Add(shooterHandle)
-                else
-                    let currentProbe = probe shooter
-
-                    if hasActiveAimOrFirePath currentProbe then
-                        candidate.LastTouched <- now
-
-                    if now - candidate.LastTouched > candidateLifetimeTicks then
-                        diagnostics.RecordAimWindowProbe(
-                            "EXPIRED",
-                            "CandidateLifetime",
-                            candidate.Relation,
-                            currentProbe)
-                        removals.Add(shooterHandle)
-                    else
-                        let halfRiseAimPath =
-                            currentProbe.GunTaskActive &&
-                            currentProbe.AimFromGroundActive
-
-                        let mountedWeaponAimPath =
-                            currentProbe.VehicleMountedWeaponTaskActive &&
-                            currentProbe.CombatActive
-
-                        let driveByAimPath =
-                            currentProbe.VehicleGunTaskActive ||
-                            (currentProbe.GunTaskActive &&
-                             currentProbe.AimGunVehicleDriveByActive)
-
-                        let standingAimPath =
-                            currentProbe.GunTaskActive &&
-                            currentProbe.ShootAtTargetActive
-
-                        let mutable combatTarget = Ped(0)
-                        let hasCombatTarget =
-                            combat.TryGetTarget(shooter, &combatTarget) &&
-                            combatTarget.Value <> 0 &&
-                            combatTarget.Value <> shooter.Value &&
-                            peds.IsLivingHuman(combatTarget)
-
-                        if hasCombatTarget then
-                            let storedRelation = aims.TryGet(shooter)
-                            let relation =
-                                match storedRelation with
-                                | Some value when value.Target.Value = combatTarget.Value ->
-                                    value
-                                | _ ->
-                                    { candidate.Relation with
-                                        Target = combatTarget
-                                        TargetAddress = 0UL
-                                        TargetBone = BoneTag.Head
-                                        SourcePerformanceCounter = now }
-
-                            updateCandidateRelation "CombatTarget" candidate relation
-                        else
-                            match aims.TryGet(shooter) with
-                            | Some relation
-                                when now >= relation.SourcePerformanceCounter &&
-                                     now - relation.SourcePerformanceCounter <= targetEvidenceLifetimeTicks ->
-                                updateCandidateRelation "RecentTargetEvent" candidate relation
-                            | _ ->
-                                markTargetUnavailable "GameTargetUnavailable" candidate
-
-                        recordProbeIfChanged candidate currentProbe
-
-                        let gunControllerActive =
-                            currentProbe.GunTaskActive ||
-                            currentProbe.VehicleGunTaskActive
-
-                        if mountedWeaponAimPath then
-                            if candidate.Stage <> AimWindowStage.HeadTrackWindow then
-                                openHeadTrackWindow
-                                    candidate
-                                    currentProbe
-                                    "VehicleMountedWeaponObserveOnly"
-
-                            resetHeadLatch candidate
-                        elif gunControllerActive then
-                            if candidate.Stage <> AimWindowStage.HeadTrackWindow then
-                                openHeadTrackWindow
-                                    candidate
-                                    currentProbe
-                                    (if driveByAimPath then
-                                         "VehicleDriveBy"
-                                     elif halfRiseAimPath then
-                                         "AimFromGround"
-                                     elif standingAimPath then
-                                         "ShootAtTarget"
-                                     else
-                                         "GunControllerActive")
-
-                            if candidate.TargetAvailable then
-                                applyHeadTarget candidate "PoseRefresh" |> ignore
-                        elif currentProbe.MoveWithinAttackWindowActive then
-                            if candidate.Stage <> AimWindowStage.Positioning then
-                                closeHeadTrackWindow
-                                    candidate
-                                    currentProbe
-                                    "MoveWithinAttackWindowWithoutGunController"
-                                    AimWindowStage.Positioning
-                                diagnostics.RecordAimWindowProbe(
-                                    "POSITIONING",
-                                    "MoveWithinAttackWindowWithoutGunController",
-                                    candidate.Relation,
-                                    currentProbe)
-                        else
-                            if candidate.Stage = AimWindowStage.HeadTrackWindow then
-                                closeHeadTrackWindow
-                                    candidate
-                                    currentProbe
-                                    (if not currentProbe.GunTaskActive &&
-                                        not currentProbe.VehicleGunTaskActive &&
-                                        not currentProbe.VehicleMountedWeaponTaskActive then
-                                         "WeaponAimTaskEnded"
-                                     else
-                                         "AimPathEnded")
-                                    AimWindowStage.WaitingForAttackWindow
-                            elif candidate.Stage = AimWindowStage.Positioning then
-                                candidate.Stage <- AimWindowStage.WaitingForAttackWindow
-                                diagnostics.RecordAimWindowProbe(
-                                    "WAITING",
-                                    "PositioningEndedWithoutAimPath",
-                                    candidate.Relation,
-                                    currentProbe)
-
-            for shooterHandle in removals do
-                removeCandidate shooterHandle
-
-    member _.Clear() =
-        candidates.Clear()
-        removals.Clear()
-        pendingWindowShots.Clear()
-        aims.Clear()
-        shots.Clear()
+    member _.Stop() =
+        updates.Dispose()
+        try
+            report.Write()
+            longRange.Reset()
+            headAim.Reset()
+        finally
+            (damage :> IDisposable).Dispose()

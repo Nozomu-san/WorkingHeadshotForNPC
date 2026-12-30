@@ -1,475 +1,145 @@
-namespace PedHeadAim.Source
+namespace WorkingHeadshotForNPC.Source
 
 open System
-open System.Globalization
-open System.IO
+open System.Collections.Generic
 open System.Numerics
+open CommunityScriptHookVDotNetCore.Source
 open LowLevelEvents.Source
-open System.Text
 open StandardGameOperations.Source
 
 [<Sealed>]
-type internal LongRangeDiagnostics(logPath: string) =
-    let gate = obj()
-    let mutable disposed = false
-    let mutable writer : StreamWriter option = None
+type internal HeadshotLog(path: string, enabled: bool) =
+    let log = if enabled then Some(RuntimeFileLog.Open("WorkingHeadshotForNPC", path, true)) else None
 
-    let formatSingle (value: single) =
-        if Single.IsFinite(value) then
-            value.ToString("0.###", CultureInfo.InvariantCulture)
-        else
-            value.ToString(CultureInfo.InvariantCulture)
+    let write (text: string) =
+        log |> Option.iter (fun value -> value.Publish(RuntimeFileLogLevel.Information, text) |> ignore)
 
-    let formatVector (value: Vector3) =
-        $"({formatSingle value.X},{formatSingle value.Y},{formatSingle value.Z})"
+    member _.Message(text: string) = write text
 
-    let isFiniteVector (value: Vector3) =
-        Single.IsFinite(value.X) &&
-        Single.IsFinite(value.Y) &&
-        Single.IsFinite(value.Z)
-
-    let tryPointToSegment (startPoint: Vector3) (endPoint: Vector3) (point: Vector3) =
-        let path = endPoint - startPoint
-        let lengthSquared = path.LengthSquared()
-
-        if not (isFiniteVector startPoint) ||
-           not (isFiniteVector endPoint) ||
-           not (isFiniteVector point) ||
-           not (Single.IsFinite(lengthSquared)) ||
-           lengthSquared <= 0.000001f then
-            None
-        else
-            let rawFraction =
-                Vector3.Dot(point - startPoint, path) / lengthSquared
-
-            if not (Single.IsFinite(rawFraction)) then
-                None
-            else
-                let fraction = Math.Clamp(rawFraction, 0.0f, 1.0f)
-                let closestPoint = startPoint + path * fraction
-                let delta = closestPoint - point
-                let distance = delta.Length()
-
-                if isFiniteVector closestPoint &&
-                   isFiniteVector delta &&
-                   Single.IsFinite(distance) then
-                    Some(fraction, closestPoint, delta, distance)
-                else
-                    None
-
-    let tryPointToForwardRay (startPoint: Vector3) (directionPoint: Vector3) (point: Vector3) =
-        let path = directionPoint - startPoint
-        let lengthSquared = path.LengthSquared()
-
-        if not (isFiniteVector startPoint) ||
-           not (isFiniteVector directionPoint) ||
-           not (isFiniteVector point) ||
-           not (Single.IsFinite(lengthSquared)) ||
-           lengthSquared <= 0.000001f then
-            None
-        else
-            let rawScale =
-                Vector3.Dot(point - startPoint, path) / lengthSquared
-
-            if not (Single.IsFinite(rawScale)) then
-                None
-            else
-                let scale = MathF.Max(rawScale, 0.0f)
-                let closestPoint = startPoint + path * scale
-                let delta = closestPoint - point
-                let distance = delta.Length()
-
-                if isFiniteVector closestPoint &&
-                   isFiniteVector delta &&
-                   Single.IsFinite(distance) then
-                    Some(scale, closestPoint, delta, distance)
-                else
-                    None
-
-    let midpoint (left: Vector3 option) (right: Vector3 option) =
-        match left, right with
-        | Some first, Some second ->
-            let value = (first + second) * 0.5f
-            if isFiniteVector value then Some value else None
-        | _ -> None
-
-    let writeLine (payload: string) =
-        lock gate (fun () ->
-            if not disposed then
-                match writer with
-                | Some output ->
-                    output.Write(DateTime.Now.ToString("O", CultureInfo.InvariantCulture))
-                    output.Write(' ')
-                    output.WriteLine(payload)
-                | None -> ())
-
-    do
-        try
-            let path = Path.GetFullPath(logPath)
-            let stream =
-                new FileStream(
-                    path,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.ReadWrite,
-                    64 * 1024,
-                    FileOptions.SequentialScan)
-            let output =
-                new StreamWriter(
-                    stream,
-                    UTF8Encoding(false),
-                    64 * 1024)
-            output.AutoFlush <- false
-            writer <- Some output
-            writeLine "LIFECYCLE state=START"
-            writeLine "RESEARCH taskSource=GET_IS_TASK_ACTIVE scope=activeCandidates polling=bounded"
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException
-        | :? ArgumentException
-        | :? NotSupportedException ->
-            writer <- None
-
-    member _.RecordEvent(
-        kind: string,
-        sequence: uint64,
-        shooterHandle: int,
-        shooterAddress: uint64,
-        targetHandle: int,
-        targetAddress: uint64,
-        weaponHash: uint32) =
-
-        writeLine (
-            $"EVENT kind={kind} seq={sequence} shooter={shooterHandle} " +
-            $"shooterAddr=0x{shooterAddress:X} target={targetHandle} " +
-            $"targetAddr=0x{targetAddress:X} weapon=0x{weaponHash:X8}")
-
-    member _.RecordImpact(event: BulletImpactEvent, matched: bool) =
-        writeLine (
-            $"EVENT kind=BulletImpact seq={event.Sequence} shooter={event.ShooterHandle} " +
-            $"shooterAddr=0x{event.ShooterAddress:X} weapon=0x{event.WeaponHash:X8} " +
-            $"source={formatVector event.SourcePosition} impact={formatVector event.ImpactPosition} " +
-            $"matchedShot={matched}")
-
-    member _.RecordMelee(event: MeleeActionEvent) =
-        writeLine (
-            $"EVENT kind=MeleeAction seq={event.Sequence} entity={event.RelatedEntityHandle} " +
-            $"entityAddr=0x{event.RelatedEntityAddress:X} stream={event.Stream}")
-
-    member _.RecordDamage(
-        sequence: uint64,
-        culpritHandle: int,
-        culpritAddress: uint64,
-        victimHandle: int,
-        victimAddress: uint64,
-        weaponHash: uint32,
-        baseDamage: single) =
-
-        writeLine (
-            $"EVENT kind=Damage seq={sequence} shooter={culpritHandle} " +
-            $"shooterAddr=0x{culpritAddress:X} target={victimHandle} " +
-            $"targetAddr=0x{victimAddress:X} weapon=0x{weaponHash:X8} " +
-            $"baseDamage={formatSingle baseDamage}")
-
-    member _.RecordDamageBoneClassification(
-        sequence: uint64,
-        victimHandle: int,
-        boneAvailable: bool,
-        boneTag: uint16,
-        isHead: bool) =
-
-        writeLine (
-            $"DAMAGE_CLASSIFICATION seq={sequence} target={victimHandle} " +
-            $"boneAvailable={boneAvailable} boneTag=0x{boneTag:X4} isHead={isHead}")
-
-    member _.RecordHeadshotDecision(
-        state: string,
-        reason: string,
-        damageSequence: uint64,
-        shotSequence: uint64,
-        impactSequence: uint64,
-        shooterHandle: int,
-        targetHandle: int,
-        weaponHash: uint32,
-        baseDamage: single,
-        multiplier: int,
-        additionalDamage: int,
-        multiplierSource: string,
-        baseDamageSource: string) =
-
-        writeLine (
-            $"HEADSHOT state={state} reason={reason} damageSeq={damageSequence} " +
-            $"shotSeq={shotSequence} impactSeq={impactSequence} shooter={shooterHandle} " +
-            $"target={targetHandle} weapon=0x{weaponHash:X8} " +
-            $"baseDamage={formatSingle baseDamage} multiplier={multiplier} " +
-            $"additionalDamage={additionalDamage} multiplierSource={multiplierSource} " +
-            $"baseDamageSource={baseDamageSource}")
-
-    member _.RecordAimWindowProbe(
-        state: string,
-        reason: string,
-        relation: AimRelation,
-        probe: AimWindowProbe) =
-
-        writeLine (
-            $"AIM_WINDOW state={state} reason={reason} shooter={relation.Shooter.Value} " +
-            $"shooterAddr=0x{relation.ShooterAddress:X} target={relation.Target.Value} " +
-            $"targetAddr=0x{relation.TargetAddress:X} sourceSeq={relation.SourceSequence} " +
-            $"sourceQpc={relation.SourcePerformanceCounter} getUpTask={probe.GetUpTaskActive} " +
-            $"fallAndGetUpTask={probe.FallAndGetUpTaskActive} " +
-            $"gunTask={probe.GunTaskActive} vehicleGun={probe.VehicleGunTaskActive} " +
-            $"vehicleMountedWeapon={probe.VehicleMountedWeaponTaskActive} " +
-            $"aimFromGround={probe.AimFromGroundActive} " +
-            $"aimGunVehicleDriveBy={probe.AimGunVehicleDriveByActive} " +
-            $"shootAtTarget={probe.ShootAtTargetActive} " +
-            $"moveWithinAttackWindow={probe.MoveWithinAttackWindowActive} " +
-            $"combat={probe.CombatActive} threatResponse={probe.ThreatResponseActive} " +
-            $"weaponInHand={probe.WeaponInHand} ready={probe.ReadyToShoot} " +
-            $"ragdoll={probe.Ragdoll} gettingUp={probe.GettingUp}")
-
-    member _.RecordTargetRelation(
-        state: string,
-        reason: string,
-        shooterHandle: int,
-        shooterAddress: uint64,
-        oldTarget: int,
-        newTarget: int,
-        generation: int,
-        stage: string) =
-
-        writeLine (
-            $"TARGET_RELATION state={state} reason={reason} shooter={shooterHandle} " +
-            $"shooterAddr=0x{shooterAddress:X} oldTarget={oldTarget} newTarget={newTarget} " +
-            $"generation={generation} stage={stage}")
-
-    member _.RecordHeadTarget(
-        state: string,
-        reason: string,
-        relation: AimRelation,
-        chestWorld: Vector3,
-        headWorld: Vector3) =
-
-        let span = Vector3.Distance(chestWorld, headWorld)
-        writeLine (
-            $"HEAD_TARGET state={state} reason={reason} shooter={relation.Shooter.Value} " +
-            $"target={relation.Target.Value} chest={formatVector chestWorld} " +
-            $"head={formatVector headWorld} chestHeadSpan={formatSingle span}")
-
-    member _.RecordHeadTargetMeasurement(
-        state: string,
-        reason: string,
-        relation: AimRelation,
-        strategy: string,
-        targetVehicle: int,
-        chestWorld: Vector3,
-        headWorld: Vector3,
-        referenceOffset: Vector3,
-        desiredOffset: Vector3,
-        targetOffset: Vector3,
-        targetWorldPosition: Vector3) =
-
-        let span = Vector3.Distance(chestWorld, headWorld)
-        writeLine (
-            $"HEAD_TARGET state={state} reason={reason} shooter={relation.Shooter.Value} " +
-            $"target={relation.Target.Value} strategy={strategy} targetVehicle={targetVehicle} " +
-            $"chest={formatVector chestWorld} head={formatVector headWorld} " +
-            $"chestHeadSpan={formatSingle span} referenceOffset={formatVector referenceOffset} " +
-            $"desiredOffset={formatVector desiredOffset} targetOffset={formatVector targetOffset} " +
-            $"worldTarget={formatVector targetWorldPosition}")
-
-    member _.RecordWindowShot(
-        state: string,
-        relation: AimRelation,
-        sequence: uint64,
-        weaponHash: uint32) =
-
-        writeLine (
-            $"WINDOW_SHOT state={state} seq={sequence} shooter={relation.Shooter.Value} " +
-            $"shooterAddr=0x{relation.ShooterAddress:X} target={relation.Target.Value} " +
-            $"targetAddr=0x{relation.TargetAddress:X} weapon=0x{weaponHash:X8}")
-
-    member _.RecordWindowImpact(
-        shotSequence: uint64,
-        impactSequence: uint64,
-        shooterHandle: int,
-        targetHandle: int,
-        source: Vector3,
-        impact: Vector3,
-        headWorld: Vector3,
-        chestWorld: Vector3) =
-
-        let headDistance = Vector3.Distance(impact, headWorld)
-        let chestDistance = Vector3.Distance(impact, chestWorld)
-
-        let headRay =
-            match tryPointToSegment source impact headWorld with
-            | Some(fraction, closestPoint, delta, distance) ->
-                $" rayDistanceToHead={formatSingle distance} " +
-                $"headRayFraction={formatSingle fraction} " +
-                $"headRayClosest={formatVector closestPoint} " +
-                $"headRayDelta={formatVector delta}"
-            | None ->
-                " rayDistanceToHead=unavailable"
-
-        let chestRay =
-            match tryPointToSegment source impact chestWorld with
-            | Some(fraction, closestPoint, delta, distance) ->
-                $" rayDistanceToChest={formatSingle distance} " +
-                $"chestRayFraction={formatSingle fraction} " +
-                $"chestRayClosest={formatVector closestPoint} " +
-                $"chestRayDelta={formatVector delta}"
-            | None ->
-                " rayDistanceToChest=unavailable"
-
-        writeLine (
-            $"WINDOW_IMPACT shotSeq={shotSequence} impactSeq={impactSequence} " +
-            $"shooter={shooterHandle} target={targetHandle} source={formatVector source} " +
-            $"impact={formatVector impact} head={formatVector headWorld} " +
-            $"chest={formatVector chestWorld} distanceToHead={formatSingle headDistance} " +
-            $"distanceToChest={formatSingle chestDistance}" +
-            headRay +
-            chestRay)
-
-    member _.RecordHeadAnchorProbe(
-        shotSequence: uint64,
-        impactSequence: uint64,
-        shooterHandle: int,
-        targetHandle: int,
-        targetVehicle: int,
-        source: Vector3,
-        impact: Vector3,
-        anchors: HeadAnchorSnapshot) =
-
-        let eyeCenter = midpoint anchors.LeftEye anchors.RightEye
-        let cheekCenter = midpoint anchors.LeftCheek anchors.RightCheek
-        let faceInterior = midpoint eyeCenter cheekCenter
-        let headInterior = midpoint anchors.SkelHead faceInterior
-
-        let formatAnchor (name: string) (point: Vector3 option) =
-            match point with
-            | None ->
-                $"{name}=unavailable"
-            | Some value ->
-                match tryPointToSegment source impact value with
-                | Some(fraction, closestPoint, delta, distance) ->
-                    $"{name}={formatVector value} " +
-                    $"{name}RayDistance={formatSingle distance} " +
-                    $"{name}RayFraction={formatSingle fraction} " +
-                    $"{name}RayClosest={formatVector closestPoint} " +
-                    $"{name}RayDelta={formatVector delta}"
-                | None ->
-                    $"{name}={formatVector value} {name}RayDistance=unavailable"
-
-        let samples =
-            [ formatAnchor "skelHead" anchors.SkelHead
-              formatAnchor "ikHead" anchors.IkHead
-              formatAnchor "facialRoot" anchors.FacialRoot
-              formatAnchor "leftEye" anchors.LeftEye
-              formatAnchor "rightEye" anchors.RightEye
-              formatAnchor "eyeCenter" eyeCenter
-              formatAnchor "leftCheek" anchors.LeftCheek
-              formatAnchor "rightCheek" anchors.RightCheek
-              formatAnchor "cheekCenter" cheekCenter
-              formatAnchor "browCenter" anchors.BrowCenter
-              formatAnchor "jaw" anchors.Jaw
-              formatAnchor "faceInterior" faceInterior
-              formatAnchor "headInterior" headInterior ]
-            |> String.concat " "
-
-        writeLine (
-            $"RAY_HEAD_PROBE shotSeq={shotSequence} impactSeq={impactSequence} " +
-            $"shooter={shooterHandle} target={targetHandle} targetVehicle={targetVehicle} " +
-            $"source={formatVector source} impact={formatVector impact} {samples}")
-
-
-    member _.RecordAimReferenceProbe(
-        shotSequence: uint64,
-        impactSequence: uint64,
-        shooterHandle: int,
-        targetHandle: int,
-        targetVehicle: int,
-        source: Vector3,
-        impact: Vector3,
-        headWorld: Vector3,
-        headFrame: PedBoneFrameMeasurement option,
-        headPedLocal: Vector3 option,
-        rayPedLocal: Vector3 option,
-        headVehicleLocal: Vector3 option,
-        rayVehicleLocal: Vector3 option) =
-
-        match tryPointToForwardRay source impact headWorld with
-        | None ->
-            writeLine (
-                $"AIM_REFERENCE_PROBE shotSeq={shotSequence} impactSeq={impactSequence} " +
-                $"shooter={shooterHandle} target={targetHandle} targetVehicle={targetVehicle} " +
-                "state=unavailable")
-        | Some(rayScale, rayClosest, worldDelta, rayDistance) ->
-            let headFrameText =
-                match headFrame with
-                | None ->
-                    " headBoneFrame=unavailable"
-                | Some frame ->
-                    let boneLocalDelta =
-                        Vector3(
-                            Vector3.Dot(worldDelta, frame.LocalX),
-                            Vector3.Dot(worldDelta, frame.LocalY),
-                            Vector3.Dot(worldDelta, frame.LocalZ))
-                    let originAgreement =
-                        Vector3.Distance(frame.Origin, frame.IndexedOrigin)
-
-                    $" headBoneIndex={frame.BoneIndex} " +
-                    $"headByTag={formatVector frame.Origin} " +
-                    $"headByIndex={formatVector frame.IndexedOrigin} " +
-                    $"headMethodDelta={formatSingle originAgreement} " +
-                    $"headBoneLocalDelta={formatVector boneLocalDelta}"
-
-            let pedFrameText =
-                match headPedLocal, rayPedLocal with
-                | Some headLocal, Some rayLocal ->
-                    let delta = rayLocal - headLocal
-                    $" headPedLocal={formatVector headLocal} " +
-                    $"rayPedLocal={formatVector rayLocal} " +
-                    $"pedLocalDelta={formatVector delta}"
-                | _ ->
-                    " pedLocalDelta=unavailable"
-
-            let vehicleFrameText =
-                match headVehicleLocal, rayVehicleLocal with
-                | Some headLocal, Some rayLocal ->
-                    let delta = rayLocal - headLocal
-                    $" headVehicleLocal={formatVector headLocal} " +
-                    $"rayVehicleLocal={formatVector rayLocal} " +
-                    $"vehicleLocalDelta={formatVector delta}"
-                | _ ->
-                    " vehicleLocalDelta=unavailable"
-
-            writeLine (
-                $"AIM_REFERENCE_PROBE shotSeq={shotSequence} impactSeq={impactSequence} " +
-                $"shooter={shooterHandle} target={targetHandle} targetVehicle={targetVehicle} " +
-                $"source={formatVector source} impact={formatVector impact} " +
-                $"head={formatVector headWorld} forwardRayScale={formatSingle rayScale} " +
-                $"forwardRayClosest={formatVector rayClosest} " +
-                $"forwardRayDistance={formatSingle rayDistance} " +
-                $"worldDelta={formatVector worldDelta}" +
-                headFrameText +
-                pedFrameText +
-                vehicleFrameText)
-
-    member _.RecordConfigurationIssue(severity: string, message: string) =
-        writeLine $"CONFIG severity={severity} message={message}"
-
-    member _.RecordLifecycle(state: string) =
-        writeLine $"LIFECYCLE state={state}"
+    member _.Update(update: ShotUpdate) =
+        if enabled then
+            match update.Stage with
+            | ShotStage.Fired ->
+                write $"{update.ShooterHandle} fired 0x{update.WeaponHash:X8} at {update.VictimHandle}."
+            | ShotStage.GunTaskStarted -> write $"{update.ShooterHandle} starts to use its gun."
+            | ShotStage.Drawn -> write $"{update.EventName}: {update.ShooterHandle}, {update.VictimHandle}."
+            | ShotStage.Aimed -> write $"{update.ShooterHandle} aims at {update.VictimHandle}."
+            | ShotStage.NearMiss -> write $"A bullet of {update.ShooterHandle} passed {update.VictimHandle}."
+            | ShotStage.Damaged when not (isNull update.Shot) ->
+                write $"{update.VictimHandle} was hit by {update.ShooterHandle}: 0x{update.WeaponHash:X8}."
+            | _ -> ()
 
     interface IDisposable with
-        member _.Dispose() =
-            lock gate (fun () ->
-                if not disposed then
-                    disposed <- true
-                    match writer with
-                    | Some output ->
-                        output.Write(DateTime.Now.ToString("O", CultureInfo.InvariantCulture))
-                        output.WriteLine(" LIFECYCLE state=STOP")
-                        output.Dispose()
-                    | None -> ()
-                    writer <- None)
+        member _.Dispose() = log |> Option.iter (fun value -> value.Dispose())
+
+[<Sealed>]
+type private ShooterRecord(target: int) =
+    member val Target = target with get, set
+    member val Moves = 0 with get, set
+    member val BulletsSinceMove = 0 with get, set
+
+[<Sealed>]
+type private HitCount() =
+    member val Hits = 0 with get, set
+    member val Heads = 0 with get, set
+
+[<Sealed>]
+type internal HeadshotReport(game: IStandardGameOperations, log: string -> unit) =
+    let moved = Dictionary<int, ShooterRecord>()
+    let shooters = HashSet<int>()
+    let misses = Dictionary<string, int>()
+    let same, other, unmoved = HitCount(), HitCount(), HitCount()
+    let player, people = HitCount(), HitCount()
+    let near, far = HitCount(), HitCount()
+    let mutable movedInTime = 0
+    let mutable lastHit: struct (obj * int) = struct (null, 0)
+    let mutable lastLanded: obj = null
+
+    let nameBone bone =
+        match int bone with
+        | 31086 -> "head"
+        | 39317 -> "neck"
+        | 24816 | 24817 | 24818 | 57597 -> "chest"
+        | 11816 | 23553 -> "belly"
+        | 45509 | 61163 | 18905 | 40269 | 28252 | 57005 | 64729 | 10706 -> "arm"
+        | 58271 | 63931 | 14201 | 51826 | 36864 | 52301 -> "leg"
+        | other -> $"bone {other}"
+
+    let place shooter =
+        if game.Peds.GetCurrentVehicle(Ped(shooter)).Value <> 0 then "in a vehicle" else "on foot"
+
+    let distance shooter target =
+        Vector3.Distance(game.Entities.GetPosition(Ped(shooter)), game.Entities.GetPosition(Ped(target)))
+
+    let count (group: HitCount) isHead =
+        group.Hits <- group.Hits + 1
+        if isHead then group.Heads <- group.Heads + 1
+
+    member _.Moved(shooter: int, target: int, cause: string) =
+        let isKnown, known = moved.TryGetValue(shooter)
+        let person = if isKnown then known else ShooterRecord(target)
+        let isNewTarget = not isKnown || person.Target <> target
+        moved[shooter] <- person
+        person.Target <- target
+        person.Moves <- person.Moves + 1
+        person.BulletsSinceMove <- 0
+        if isNewTarget then log $"{shooter}, {place shooter}: aim moved to the head of {target} ({cause})."
+
+    member _.Fired(shooter: int) =
+        let isMoved, person = moved.TryGetValue(shooter)
+        if isMoved then person.BulletsSinceMove <- person.BulletsSinceMove + 1
+        if shooters.Add(shooter) then
+            if isMoved then movedInTime <- movedInTime + 1
+            else log $"{shooter}, {place shooter}: fired its first bullet before its aim was moved."
+
+    member _.Landed(shooter: int, position: Vector3, shot: obj) =
+        match moved.TryGetValue(shooter) with
+        | true, person when not (obj.ReferenceEquals(lastLanded, shot)) ->
+            lastLanded <- shot
+            let mutable head = Vector3.Zero
+            if game.Ballistics.TryGetPedBonePosition(Ped(person.Target), BoneTag.Head, &head) then
+                log $"{shooter}: the bullet landed {Vector3.Distance(position, head):F2} m from the head of {person.Target}, fired from {distance shooter person.Target:F0} m."
+        | _ -> ()
+
+    member _.Damaged(shooter: int, victim: int, isPlayer: bool, shot: obj, bone: uint16) =
+        let struct (knownShot, knownVictim) = lastHit
+        let isSameShot = obj.ReferenceEquals(knownShot, shot) && knownVictim = victim
+        if not isSameShot then
+            lastHit <- struct (shot, victim)
+            let isHead = bone = BoneTag.Head
+            let detail =
+                match moved.TryGetValue(shooter) with
+                | true, person when person.Target = victim ->
+                    count same isHead
+                    $"bullet {person.BulletsSinceMove} after move {person.Moves}, the same target"
+                | true, person ->
+                    count other isHead
+                    $"bullet {person.BulletsSinceMove} after move {person.Moves}, another target"
+                | _ ->
+                    count unmoved isHead
+                    "the aim was not moved"
+            count (if isPlayer then player else people) isHead
+            let away = distance shooter victim
+            count (if away > GameValues.NormalFiringRange then far else near) isHead
+            let name = nameBone bone
+            log $"{shooter}, {place shooter}, hit {victim} in the {name} from {away:F0} m: {detail}."
+            if not isHead then
+                misses[name] <- (match misses.TryGetValue(name) with | true, count -> count + 1 | _ -> 1)
+
+    member _.Summary =
+        let hits = player.Hits + people.Hits
+        let heads = player.Heads + people.Heads
+        let share = if hits = 0 then 0 else heads * 100 / hits
+        let lines =
+            [ $"Head {heads} of {hits} hits ({share}%%)."
+              $"The player: head {player.Heads} of {player.Hits}. Other people: head {people.Heads} of {people.Hits}."
+              $"Up to {GameValues.NormalFiringRange:F0} m: head {near.Heads} of {near.Hits}. Beyond {GameValues.NormalFiringRange:F0} m: head {far.Heads} of {far.Hits}."
+              $"Aim moved, the same target: head {same.Heads} of {same.Hits}."
+              $"Aim moved, another target: head {other.Heads} of {other.Hits}."
+              $"Aim not moved: head {unmoved.Heads} of {unmoved.Hits}."
+              $"Aim moved before the first bullet: {movedInTime} of {shooters.Count} shooters." ]
+        let others = misses |> Seq.sortByDescending _.Value |> Seq.map (fun pair -> $"{pair.Value} x {pair.Key}")
+        String.Join("\n", Seq.append lines others)
+
+    member this.Write() =
+        if player.Hits + people.Hits <> 0 then log (this.Summary.Replace("\n", " | "))

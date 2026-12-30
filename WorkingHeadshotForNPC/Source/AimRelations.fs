@@ -1,176 +1,55 @@
-namespace PedHeadAim.Source
+namespace WorkingHeadshotForNPC.Source
 
 open System.Collections.Generic
 open System.Numerics
-open LowLevelEvents.Source
+open Alloc8orStandardNatives.Source
 open StandardGameOperations.Source
 
 [<Sealed>]
-type internal AimRelationStore(
-    peds: IPedOperations,
-    ballistics: IBallisticOperations) =
+type internal HeadAim(game: IStandardGameOperations, headTargetRatio: single) =
+    let gunTasks = [| 290; 200; 295; 4 |]
+    let aimed = Dictionary<int, Ped>()
 
-    let relations = Dictionary<int, AimRelation>()
+    let send (shooter: Ped) (target: Ped) (offset: Vector3) =
+        StandardNatives.SET_DRIVEBY_TASK_TARGET(
+            Alloc8orStandardNatives.Source.Ped(shooter.Value),
+            Alloc8orStandardNatives.Source.Ped(target.Value),
+            Alloc8orStandardNatives.Source.Vehicle(0),
+            offset.X,
+            offset.Y,
+            offset.Z)
 
-    let isNpcShooter (ped: Ped) =
-        if ped.Value = 0 || not (peds.IsLivingHuman(ped)) then
+    let findOffset (target: Ped) =
+        let ped = Alloc8orStandardNatives.Source.Ped(target.Value)
+        let entity = Alloc8orStandardNatives.Source.Entity(target.Value)
+        let bone tag = StandardNatives.GET_PED_BONE_COORDS(ped, int tag, 0.0f, 0.0f, 0.0f)
+        let toLocal (position: Vector3) =
+            StandardNatives.GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS(entity, position.X, position.Y, position.Z)
+        let chest = bone BoneTag.Chest
+        toLocal (chest + (bone BoneTag.Head - chest) * headTargetRatio) - toLocal chest
+
+    member _.IsMoved(shooter: Ped, target: int) =
+        match aimed.TryGetValue(shooter.Value) with
+        | true, known -> target = 0 || known.Value = target
+        | _ -> false
+
+    member _.IsUsingGun(shooter: Ped) =
+        gunTasks |> Array.exists (fun task -> game.Peds.IsTaskActive(shooter, task))
+
+    member _.TryMove(shooter: Ped, target: Ped) =
+        let offset = findOffset target
+        if Vector.isFinite offset && offset <> Vector3.Zero then
+            send shooter target offset
+            aimed[shooter.Value] <- target
+            true
+        else
             false
-        else
-            let player = peds.GetPlayerPed()
-            player.Value = 0 || ped.Value <> player.Value
 
-    let removeRelation shooterHandle =
-        relations.Remove(shooterHandle) |> ignore
-
-    let observeRelation
-        sequence
-        performanceCounter
-        shooterAddress
-        (shooter: Ped)
-        (target: Ped)
-        targetAddress =
-
-        let shooterAlive = peds.IsLivingHuman(shooter)
-        let targetAlive = peds.IsLivingHuman(target)
-        let npcShooter = shooterAlive && isNpcShooter shooter
-
-        if shooterAddress = 0UL ||
-           shooter.Value = target.Value ||
-           not npcShooter ||
-           not targetAlive then
-            None
-        else
-            let previous =
-                match relations.TryGetValue(shooter.Value) with
-                | true, value -> Some value
-                | _ -> None
-
-            let resolvedTargetAddress =
-                match previous with
-                | Some value
-                    when value.Target.Value = target.Value &&
-                         targetAddress = 0UL ->
-                    value.TargetAddress
-                | _ ->
-                    targetAddress
-
-            let relation =
-                { Shooter = shooter
-                  ShooterAddress = shooterAddress
-                  Target = target
-                  TargetAddress = resolvedTargetAddress
-                  TargetBone = BoneTag.Head
-                  SourceSequence = sequence
-                  SourcePerformanceCounter = performanceCounter }
-
-            relations[shooter.Value] <- relation
-            Some relation
-
-    member _.Observe(event: GunAimedAtEvent) =
-        observeRelation
-            event.Sequence
-            event.PerformanceCounter
-            event.ShooterAddress
-            (Ped(event.ShooterHandle))
-            (Ped(event.VictimHandle))
-            event.VictimAddress
-
-    member _.ObserveThreat(event: EntityDamageEvent) =
-        if event.VictimHandle = 0 ||
-           event.CulpritHandle = 0 ||
-           event.VictimAddress = 0UL ||
-           event.CulpritAddress = 0UL ||
-           event.VictimHandle = event.CulpritHandle then
-            None
-        else
-            observeRelation
-                event.Sequence
-                event.PerformanceCounter
-                event.VictimAddress
-                (Ped(event.VictimHandle))
-                (Ped(event.CulpritHandle))
-                event.CulpritAddress
-
-    member _.ObserveNearMiss(event: GunShotWhizzedByEvent) =
-        if event.ShooterHandle = 0 ||
-           event.VictimHandle = 0 ||
-           event.ShooterAddress = 0UL ||
-           event.VictimAddress = 0UL ||
-           event.ShooterHandle = event.VictimHandle then
-            None
-        else
-            observeRelation
-                event.Sequence
-                event.PerformanceCounter
-                event.VictimAddress
-                (Ped(event.VictimHandle))
-                (Ped(event.ShooterHandle))
-                event.ShooterAddress
-
-    member _.ConfirmDamageTarget(event: EntityDamageEvent) =
-        if event.CulpritHandle = 0 ||
-           event.VictimHandle = 0 ||
-           event.CulpritAddress = 0UL ||
-           event.VictimAddress = 0UL then
-            None
-        else
-            match relations.TryGetValue(event.CulpritHandle) with
-            | true, relation
-                when relation.ShooterAddress = event.CulpritAddress &&
-                     relation.Target.Value = event.VictimHandle &&
-                     peds.IsLivingHuman(relation.Shooter) &&
-                     peds.IsLivingHuman(relation.Target) ->
-                let updated =
-                    if relation.TargetAddress = event.VictimAddress then
-                        relation
-                    else
-                        { relation with
-                            TargetAddress = event.VictimAddress
-                            SourceSequence = event.Sequence
-                            SourcePerformanceCounter = event.PerformanceCounter }
-
-                relations[event.CulpritHandle] <- updated
-                Some updated
-            | _ ->
-                None
-
-    member _.TryRetargetHead(
-        relation: AimRelation,
-        chest: Vector3,
-        head: Vector3) =
-
-        if not (peds.IsLivingHuman(relation.Shooter)) ||
-           not (peds.IsLivingHuman(relation.Target)) then
-            None
-        else
-            let mutable retarget =
-                Unchecked.defaultof<GunTaskRetargetMeasurement>
-
-            if ballistics.TryRetargetActiveGunTask(
-                   relation.Shooter,
-                   relation.Target,
-                   chest,
-                   head,
-                   &retarget) then
-                Some retarget
-            else
-                None
-
-    member _.TryGet(shooter: Ped) =
-        match relations.TryGetValue(shooter.Value) with
-        | true, relation
-            when relation.ShooterAddress <> 0UL &&
-                 peds.IsLivingHuman(relation.Shooter) &&
-                 peds.IsLivingHuman(relation.Target) ->
-            Some relation
-        | true, _ ->
-            removeRelation shooter.Value
-            None
-        | _ ->
-            None
-
-    member _.Remove(shooter: Ped) =
-        removeRelation shooter.Value
-
-    member _.Clear() =
-        relations.Clear()
+    member _.Reset() =
+        for KeyValue(handle, known) in aimed do
+            let shooter = Ped(handle)
+            if game.Peds.IsLivingHuman(shooter) then
+                let mutable target = Ped(0)
+                let current = if game.Combat.TryGetTarget(shooter, &target) then target else known
+                if game.Entities.IsValid(current) then send shooter current Vector3.Zero
+        aimed.Clear()

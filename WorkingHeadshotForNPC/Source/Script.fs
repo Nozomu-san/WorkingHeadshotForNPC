@@ -1,4 +1,4 @@
-namespace PedHeadAim.Source
+namespace WorkingHeadshotForNPC.Source
 
 open System
 open System.IO
@@ -6,224 +6,86 @@ open System.Threading.Tasks
 open CommunityScriptHookVDotNetCore.Source
 open LowLevelEvents.Source
 open StandardGameOperations.Source
+open StandardJsonConfiguration.Source
 
 [<Sealed>]
 type PedHeadAimScript() =
     inherit Script4()
 
+    let source = "WorkingHeadshotForNPC"
     let mutable runtime: PedHeadAimRuntime option = None
-    let mutable diagnostics: LongRangeDiagnostics option = None
-    let mutable aimedAt: ILowLevelSubscription<GunAimedAtEvent> option = None
-    let mutable gunShots: ILowLevelSubscription<GunShotEvent> option = None
-    let mutable bulletImpacts: ILowLevelSubscription<BulletImpactEvent> option = None
-    let mutable nearMisses: ILowLevelSubscription<GunShotWhizzedByEvent> option = None
-    let mutable meleeActions: ILowLevelSubscription<MeleeActionEvent> option = None
-    let mutable damages: ILowLevelSubscription<EntityDamageEvent> option = None
+    let mutable log: HeadshotLog option = None
+    let mutable commands: IDisposable list = []
+    let mutable now = TimeSpan.Zero
+    let mutable offered = false
+    let mutable services: IScriptServices option = None
 
-    let maximumEventsPerTick = 256
-    let eventStreamCount = 6
-    let mutable nextEventStream = 0
-
-    let tryProcessOne (value: PedHeadAimRuntime) =
-        let mutable attempts = 0
-        let mutable processed = false
-
-        while attempts < eventStreamCount && not processed do
-            let stream = nextEventStream
-            nextEventStream <- (nextEventStream + 1) % eventStreamCount
-
-            processed <-
-                match stream with
-                | 0 ->
-                    match aimedAt with
-                    | Some subscription ->
-                        let mutable event = Unchecked.defaultof<GunAimedAtEvent>
-                        if subscription.TryRead(&event) then
-                            value.ObserveAim(event) |> ignore
-                            true
-                        else
-                            false
-                    | None -> false
-                | 1 ->
-                    match damages with
-                    | Some subscription ->
-                        let mutable event = Unchecked.defaultof<EntityDamageEvent>
-                        if subscription.TryRead(&event) then
-                            value.ObserveDamage(event)
-                            true
-                        else
-                            false
-                    | None -> false
-                | 2 ->
-                    match gunShots with
-                    | Some subscription ->
-                        let mutable event = Unchecked.defaultof<GunShotEvent>
-                        if subscription.TryRead(&event) then
-                            value.ObserveShot(event)
-                            true
-                        else
-                            false
-                    | None -> false
-                | 3 ->
-                    match bulletImpacts with
-                    | Some subscription ->
-                        let mutable event = Unchecked.defaultof<BulletImpactEvent>
-                        if subscription.TryRead(&event) then
-                            value.ObserveImpact(event)
-                            true
-                        else
-                            false
-                    | None -> false
-                | 4 ->
-                    match nearMisses with
-                    | Some subscription ->
-                        let mutable event = Unchecked.defaultof<GunShotWhizzedByEvent>
-                        if subscription.TryRead(&event) then
-                            value.ObserveNearMiss(event)
-                            true
-                        else
-                            false
-                    | None -> false
-                | _ ->
-                    match meleeActions with
-                    | Some subscription ->
-                        let mutable event = Unchecked.defaultof<MeleeActionEvent>
-                        if subscription.TryRead(&event) then
-                            value.ObserveMelee(event)
-                            true
-                        else
-                            false
-                    | None -> false
-
-            attempts <- attempts + 1
-
-        processed
+    let offerCommands (runtime: PedHeadAimRuntime) (source: IScriptServices) =
+        match source.TryGet<IRuntimeCommands>(), source.TryGet<IStandardGameOperations>() with
+        | (true, console), (true, game) ->
+            let orPlayer (target: Nullable<Ped>) = if target.HasValue then target.Value else game.Peds.GetPlayerPed()
+            let attack = Func<Ped, Nullable<Ped>, string>(fun shooter target -> runtime.AttackHead(shooter, orPlayer target))
+            let fire = Func<Ped, Nullable<Ped>, string>(fun shooter target -> runtime.FireAtHead(shooter, orPlayer target))
+            let brawl =
+                Func<Nullable<single>, Nullable<uint32>, Nullable<single>, string>(fun radius weapon distance ->
+                    runtime.StartBrawl(
+                        (if radius.HasValue then radius.Value else 60.0f),
+                        (if weapon.HasValue then weapon.Value else GameValues.TestWeapon),
+                        (if distance.HasValue then distance.Value else 0.0f),
+                        now))
+            let report = Func<string>(fun () -> runtime.Report)
+            commands <-
+                [ console.Register(RuntimeCommand.Create("AttackHead", "an NPC fights the target and aims at the head.", attack))
+                  console.Register(RuntimeCommand.Create("FireAtHead", "an NPC fires one bullet at the head, as far as its weapon reaches.", fire))
+                  console.Register(RuntimeCommand.Create("StartBrawl", "people within the radius (60 m) get a gun and fight each other, at least the given distance apart (0 m).", brawl))
+                  console.Register(RuntimeCommand.Create("HeadshotReport", "how many hits were in the head, and why the others were not.", report)) ]
+        | _ -> ()
 
     override _.OnStartAsync(context: ScriptStartContext) : Task =
         task {
             context.CancellationToken.ThrowIfCancellationRequested()
+            services <- Some context.Services
+            let game = context.Services.GetRequired<IStandardGameOperations>()
+            let timeline = context.Services.GetRequired<IShotTimeline>()
+            let environment = context.Services.GetRequired<IScriptEnvironment>()
+            let diagnostics = context.Services.GetRequired<IRuntimeDiagnosticSink>()
 
-            let game =
-                context.Services.GetRequired<IStandardGameOperations>()
-            let weaponEvents =
-                context.Services.GetRequired<ILowLevelWeaponEventStream>()
-            let combatEvents =
-                context.Services.GetRequired<ILowLevelCombatEventStream>()
-            let damageEvents =
-                context.Services.GetRequired<ILowLevelDamageStream>()
-            let environment =
-                context.Services.GetRequired<IScriptEnvironment>()
-            let diagnosticPath =
-                Path.Combine(
-                    Path.GetFullPath(environment.ScriptsDirectory),
-                    "WorkingHeadshotForNPC.log")
-            let diagnostic =
-                new LongRangeDiagnostics(diagnosticPath)
-
-            let! loaded =
-                Configuration.loadAsync
-                    environment.ScriptsDirectory
-                    context.CancellationToken
-
+            let! loaded = Configuration.loadAsync environment.ScriptsDirectory context.CancellationToken
+            let file =
+                new HeadshotLog(
+                    Path.Combine(Path.GetFullPath(environment.ScriptsDirectory), source + ".log"),
+                    loaded.Configuration.LogEnabled)
+            log <- Some file
             for issue in loaded.Issues do
-                diagnostic.RecordConfigurationIssue(
-                    string issue.Severity,
-                    issue.Message)
+                file.Message $"{issue.Severity}: {issue.Message}"
+                match issue.Severity with
+                | JsonConfigurationSeverity.Warning -> diagnostics.Warning(source, issue.Message, "Configuration")
+                | JsonConfigurationSeverity.Error -> diagnostics.Error(source, issue.Message, "Configuration")
+                | _ -> ()
 
-            let value =
-                PedHeadAimRuntime(
-                    game.Peds,
-                    game.Combat,
-                    game.Ballistics,
-                    game.Weapons,
-                    game.Damage,
-                    loaded.Configuration,
-                    diagnostic)
+            do! Task.Run(Warmup.prepareMethods, context.CancellationToken)
+            runtime <- Some(PedHeadAimRuntime(game, timeline, loaded.Configuration, file))
+        }
 
-            let aimSubscription =
-                weaponEvents.SubscribeGunAimedAt(2048)
-            let shotSubscription =
-                weaponEvents.SubscribeGunShots(2048)
-            let impactSubscription =
-                weaponEvents.SubscribeBulletImpacts(2048)
-            let nearMissSubscription =
-                weaponEvents.SubscribeGunShotWhizzedBy(2048)
-            let meleeSubscription =
-                combatEvents.SubscribeMeleeActions(2048)
-            let damageSubscription =
-                damageEvents.SubscribeDamage(2048)
-            runtime <- Some value
-            diagnostics <- Some diagnostic
-            aimedAt <- Some aimSubscription
-            gunShots <- Some shotSubscription
-            bulletImpacts <- Some impactSubscription
-            nearMisses <- Some nearMissSubscription
-            meleeActions <- Some meleeSubscription
-            damages <- Some damageSubscription
-        } :> Task
-
-    override _.OnTick(_context: ScriptTickContext) =
+    override _.OnTick(context: ScriptTickContext) =
+        now <- context.ElapsedTime
         match runtime with
         | Some value ->
-            value.AdvanceHeadTrackWindows()
-
-            let mutable remaining = maximumEventsPerTick
-            let mutable continueProcessing = true
-            while remaining > 0 && continueProcessing do
-                if tryProcessOne value then
-                    remaining <- remaining - 1
-                else
-                    continueProcessing <- false
-
-            value.AdvanceHeadTrackWindows()
+            if not offered then
+                offered <- true
+                try services |> Option.iter (offerCommands value)
+                with :? InvalidOperationException as problem -> log |> Option.iter (fun file -> file.Message problem.Message)
+            value.Advance now
         | None -> ()
 
     override _.OnStopAsync(_context: ScriptStopContext) : Task =
-        match aimedAt with
-        | Some subscription -> subscription.Dispose()
-        | None -> ()
-
-        aimedAt <- None
-
-        match gunShots with
-        | Some subscription -> subscription.Dispose()
-        | None -> ()
-
-        gunShots <- None
-
-        match bulletImpacts with
-        | Some subscription -> subscription.Dispose()
-        | None -> ()
-
-        bulletImpacts <- None
-
-        match nearMisses with
-        | Some subscription -> subscription.Dispose()
-        | None -> ()
-
-        nearMisses <- None
-
-        match meleeActions with
-        | Some subscription -> subscription.Dispose()
-        | None -> ()
-
-        meleeActions <- None
-
-        match damages with
-        | Some subscription -> subscription.Dispose()
-        | None -> ()
-
-        damages <- None
-
-        match runtime with
-        | Some value -> value.Clear()
-        | None -> ()
-
-        runtime <- None
-
-        match diagnostics with
-        | Some value -> (value :> IDisposable).Dispose()
-        | None -> ()
-
-        diagnostics <- None
+        for command in commands do command.Dispose()
+        commands <- []
+        offered <- false
+        try
+            runtime |> Option.iter (fun value -> value.Stop())
+        finally
+            runtime <- None
+            log |> Option.iter (fun value -> (value :> IDisposable).Dispose())
+            log <- None
         Task.CompletedTask
